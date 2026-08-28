@@ -1,0 +1,62 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-no-remap' version '1.14.0-alpha.18'
+    id 'java'
+}
+
+// 发布版本号 = 模组版本 + 适配的 Minecraft 版本, 例如 1.17.0+mc26.2
+version = "${project.mod_version}+mc${project.minecraft_version}"
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+loom {
+    // MC 26.2 本体不再混淆 (无官方映射/Yarn 可用), 直接使用官方名
+    noIntermediateMappings()
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Minecraft 本体 (26.2 无混淆, 无需 mappings)
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+
+    // no-remap 模式下没有 modImplementation, 直接使用标准 implementation
+    // (Fabric Loader / Fabric API 26.2 版本均以官方名发布, 无需重映射)
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = 'UTF-8'
+    it.options.release = 17
+}
+
+jar {
+    manifest {
+        attributes([
+                "Specification-Title"   : "NRL Radio Communicator",
+                "Specification-Version" : project.mod_version,
+                "Implementation-Title"  : project.archives_base_name,
+                "Implementation-Version": project.version,
+                "Developed-By"          : "78han Team",
+                "Build-Jdk-Spec"        : 25
+        ])
+    }
+}

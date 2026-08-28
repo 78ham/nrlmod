@@ -1,0 +1,68 @@
+name: Release
+
+# 推送 v* Tag（如 v1.17.0+mc26.2）时自动构建并创建 GitHub Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Create GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        run: ./gradlew build --stacktrace
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release-assets
+          cp build/libs/*.jar release-assets/
+          cd release-assets
+          sha256sum *.jar > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract versions
+        id: ver
+        run: |
+          MOD_VERSION=$(grep -E '^mod_version=' gradle.properties | cut -d= -f2 | tr -d ' \r')
+          MC_VERSION=$(grep -E '^minecraft_version=' gradle.properties | cut -d= -f2 | tr -d ' \r')
+          echo "mod=${MOD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "mc=${MC_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: v${{ steps.ver.outputs.mod }} for Minecraft ${{ steps.ver.outputs.mc }}
+          body: |
+            **NRL Radio Communicator v${{ steps.ver.outputs.mod }}** · 适配 Minecraft ${{ steps.ver.outputs.mc }}
+
+            由 78han 团队研发 · 更新内容见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)
+
+            ### 安装
+            1. 安装 Fabric Loader ≥ 0.18.4（Minecraft ${{ steps.ver.outputs.mc }}）
+            2. 下载 Fabric API 放入 `mods`
+            3. 下载下方 jar 放入 `mods`
+
+            ### 校验
+            校验值见 `SHA256SUMS.txt`
+          files: |
+            release-assets/*.jar
+            release-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: true

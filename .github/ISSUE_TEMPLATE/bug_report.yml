@@ -1,0 +1,58 @@
+name: 🐛 Bug 反馈
+description: 报告模组的问题或异常行为
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量填写完整，这能极大加快定位速度。
+  - type: input
+    id: mod-version
+    attributes:
+      label: 模组版本
+      description: jar 文件名或版本号，如 `1.17.0+mc26.2`
+    validations:
+      required: true
+  - type: input
+    id: mc-version
+    attributes:
+      label: Minecraft / Fabric 版本
+      description: 如 `26.2 / Fabric Loader 0.19.3 / Fabric API 0.158.0+26.2`
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 发生了什么？期望是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 按 N 打开面板
+        2. 点击「连接」
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: `logs/latest.log` 中相关片段（用 ``` 代码块包裹）
+      render: shell
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他信息 / 截图
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 检查清单
+      options:
+        - label: 我已搜索过现有 Issue，确认没有重复
+          required: true
+        - label: 我使用的是最新 Release 版本
+          required: true

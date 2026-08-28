@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 使用问题 / 讨论
+    url: https://github.com/78han/nrlmod/discussions
+    about: 使用疑问、通联经验交流，请到 Discussions
+  - name: 🔒 安全漏洞
+    url: https://github.com/78han
+    about: 请勿公开提交，私下联系 78han 团队（见 SECURITY.md）
