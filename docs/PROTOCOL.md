@@ -37,7 +37,7 @@
 |:---:|---|---|
 | 0 | CONTROL | 控制 |
 | 1 | VOICE_G711 | 语音发射与接收（G.711 A-law，8 kHz，20 ms/帧） |
-| 2 | HEARTBEAT | 心跳保活（每 2 秒一次） |
+| 2 | HEARTBEAT | 每秒发送一次，超过 6 秒未收到有效回包时不显示在线 |
 | 3 | DEVICE_CONFIG | 设备配置 |
 | 5 | TEXT_MESSAGE | 文本消息（支持 `[text]` 等前缀子类型） |
 | 6 | CONTROL_CHANNEL | 频道控制 |
@@ -56,14 +56,20 @@
 | 101 | Android |
 | 102 | iOS |
 
+### 1.4 连接状态与回执
+
+发出心跳只表示客户端可以发送。来自目标地址、端口且版本和总长度完整的响应才更新在线时间。切换服务器会取消旧连接、终止 PTT，并清空旧的频道、消息、发言人和心跳记录。收发计数每个报文只增加一次。
+
+频道列表通过 Type 7 的 `0x02` 子类型获取，按 UTF-8 解析。Type 7 的 `0x01` 请求携带 4 字节大端频道 ID。发出请求后保持当前频道不变，等待 Type 5 的 `ID,名称` 回执。等待期间禁用发射与发送消息，超时后允许重试。普通设备发送的 `[text]123,hello` 按聊天消息显示。
+
 ## 2. NRLLink HTTP API
 
-通过 Java 内置 `HttpClient` 实现（见 [`NRLHttpClient.java`](../src/main/java/com/nrl/nrlmod/network/NRLHttpClient.java)），登录采用 JWT Token 认证。
+通过 JDK 自带的 `HttpURLConnection` 和 `CompletableFuture` 异步实现（见 [`NRLHttpClient.java`](../src/main/java/com/nrl/nrlmod/network/NRLHttpClient.java)），登录采用 JWT Token 认证。
 
 | 功能 | 方法与路径 | 说明 |
 |---|---|---|
 | 用户登录 | `POST /user/login` | 获取 JWT Token |
-| 用户信息 | `GET /user/info` | 用户详情（ID / 呼号 / DMR ID），登录后自动填充呼号 |
+| 用户信息 | `GET /user/info` | 查询用户详情（保留接口） |
 | 服务器列表 | `GET /platform/list` | 自动拉取所有可用 NRLLink 服务器 |
 | 在线设备 | `POST /device/list` | 设备实时状态列表 |
 | 群组列表 | `POST /group/list/mini` | 群组精简列表 |
@@ -75,6 +81,8 @@
 | MDC 反查 | `GET /user/mdcid` | ID 反查呼号 |
 | DMR 反查 | `GET /user/dmrid` | DMR ID 反查呼号 |
 
+游戏面板主动访问的 HTTP 接口只有 `/platform/list`。表内其余方法为库接口，面板的语音、频道和聊天直接走 UDP。
+
 ## 3. 音频链路
 
 | 环节 | 实现 |
@@ -83,6 +91,8 @@
 | 采样率 | 8 kHz，帧长 20 ms |
 | 采集 | `javax.sound.sampled`（[`AudioCapture.java`](../src/main/java/com/nrl/nrlmod/audio/AudioCapture.java)），支持设备选择与输入增益 |
 | 播放 | `javax.sound.sampled`（[`AudioPlayer.java`](../src/main/java/com/nrl/nrlmod/audio/AudioPlayer.java)），支持设备选择与输出音量 |
+
+麦克风和扬声器优先用 8 kHz 单声道 PCM，设备仅支持 48 或 44.1 kHz 时按 20 ms 帧转换。输入在按下 PTT 后打开，松开时停止采集并发送状态位为 0、载荷为空的语音结束包。切换输入设备和失焦也会停止发射。
 
 ---
 

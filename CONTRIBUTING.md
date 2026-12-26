@@ -25,11 +25,14 @@
    git clone https://github.com/<你的用户名>/nrlmod.git
    cd nrlmod
    ```
-2. **安装 JDK 25**（Temurin 等均可）。Gradle Wrapper (9.7.1) 会自动处理其余依赖。
+2. **安装 JDK 25**（Temurin 等均可）。Gradle Wrapper (9.9.4) 会自动处理其余依赖。
 3. **导入 IDE**：IntelliJ IDEA 直接以 Gradle 项目导入（推荐安装 Minecraft Development 插件）。
-4. **本地运行测试**：
+4. **本地运行测试**
    ```bash
-   ./gradlew runClient      # 启动开发客户端（游戏目录 run/）
+   ./gradlew build                       # 不启动游戏的测试与分发包检查
+   ./gradlew build -Pminecraft_version=1.20.1
+   python3 scripts/build_matrix.py --smoke
+   ./gradlew runClient                   # 可选，启动带窗口的开发客户端（目录 run/）
    ```
 5. 验证点：连接服务器 → PTT 发射/收听 → 频道切换 → 消息收发 → HUD 显示。
 
@@ -50,9 +53,9 @@
 
 ## 代码风格约定
 
-- Java 源码编码 **UTF-8**，字节码目标 **Java 17**，工具链 JDK 25
+- Java 源码编码 **UTF-8**，工具链 JDK 25，共用逻辑需兼容 Java 8。游戏 API 差异放在 `src/compat` 的对应适配器中
 - 缩进 4 空格；类/方法 Javadoc 使用中文注释（与现有代码风格保持一致）
-- 新增用户可见文案时，同步更新 `zh_cn.json`；界面内嵌文案需考虑后续国际化
+- 新增用户可见文案时，同步更新 `zh_cn.json` 和 `en_us.json`，并检查两种语言下的小窗口布局
 - 不引入重量级第三方依赖；保持纯 Fabric + JDK 标准库的技术栈
 - 提交前不要包含 `run/`、`build/` 产物（已在 [.gitignore](.gitignore) 中排除）
 
@@ -62,7 +65,7 @@
 
 ## 问题求助
 
-- 开发问题：发起 [Discussion](https://github.com/78han/nrlmod/discussions) 或在 Issue 中讨论
+- 开发问题：发起 [Discussion](https://github.com/78ham/nrlmod/discussions) 或在 Issue 中讨论
 - 协议细节：见 [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - 安全问题：**不要公开提交**，见 [SECURITY.md](SECURITY.md)
 

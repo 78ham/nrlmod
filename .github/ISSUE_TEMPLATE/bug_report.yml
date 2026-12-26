@@ -17,7 +17,7 @@ body:
     id: mc-version
     attributes:
       label: Minecraft / Fabric 版本
-      description: 如 `26.2 / Fabric Loader 0.19.3 / Fabric API 0.158.0+26.2`
+      description: 如 `26.2 / Fabric Loader 0.20.1 / Fabric API 0.161.2+26.2`
     validations:
       required: true
   - type: textarea
@@ -41,12 +41,13 @@ body:
     id: logs
     attributes:
       label: 日志
-      description: `logs/latest.log` 中相关片段（用 ``` 代码块包裹）
+      description: "粘贴 `logs/latest.log` 的相关片段，移除密码与个人信息。"
       render: shell
   - type: textarea
     id: extra
     attributes:
       label: 其他信息 / 截图
+      description: 显示问题请附窗口分辨率、GUI 缩放、语言和问题所在的标签页。
   - type: checkboxes
     id: checklist
     attributes:
@@ -54,5 +55,5 @@ body:
       options:
         - label: 我已搜索过现有 Issue，确认没有重复
           required: true
-        - label: 我使用的是最新 Release 版本
+        - label: 我已注明模组版本和来源（发布包、构建产物或本地构建）
           required: true
