@@ -6,10 +6,14 @@ import com.nrl.nrlmod.NRLMod;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * NRL Mod 配置 (Fabric 版)。
@@ -27,7 +31,7 @@ public class NRLConfig {
     public static final class ConfigValue<T> {
         private final String key;
         private final T defaultValue;
-        private T value;
+        private volatile T value;
 
         private ConfigValue(String key, T defaultValue) {
             this.key = key;
@@ -41,8 +45,11 @@ public class NRLConfig {
         }
 
         public void set(T newValue) {
-            this.value = newValue;
-            save();
+            synchronized (NRLConfig.class) {
+                if (Objects.equals(value, newValue)) return;
+                this.value = newValue;
+                save();
+            }
         }
 
         /** 仅供 load() 内部使用: 从 JSON 原始值设置 (避免泛型通配符捕获问题) */
@@ -111,6 +118,8 @@ public class NRLConfig {
     // ====== HUD 配置 ======
     /** 是否显示 HUD 覆盖层 */
     public static final ConfigValue<Boolean> HUD_ENABLED = new ConfigValue<>("hud.enabled", true);
+    /** 0 左上，1 右上，2 左下，3 右下。X/Y 均相对该角。 */
+    public static final ConfigValue<Integer> HUD_CORNER = new ConfigValue<>("hud.corner", 0);
     /** HUD X 位置 */
     public static final ConfigValue<Integer> HUD_X = new ConfigValue<>("hud.x", 4);
     /** HUD Y 位置 */
@@ -123,9 +132,15 @@ public class NRLConfig {
      * 在客户端入口初始化时调用一次。
      */
     public static synchronized void load() {
-        configPath = FabricLoader.getInstance().getConfigDir().resolve("nrlmod.json");
+        load(FabricLoader.getInstance().getConfigDir().resolve("nrlmod.json"));
+    }
+
+    static synchronized void load(Path path) {
+        configPath = path;
+        for (ConfigValue<?> setting : VALUES.values()) setting.setFromRaw(null);
+        if (configPath == null) return;
         if (!Files.exists(configPath)) {
-            NRLMod.LOGGER.info("[NRL] 未找到配置文件, 使用默认值: {}", configPath);
+            NRLMod.LOGGER.info("[NRL] 未找到配置文件, 使用默认值: " + configPath);
             save();
             return;
         }
@@ -140,17 +155,17 @@ public class NRLConfig {
                     }
                 }
             }
-            NRLMod.LOGGER.info("[NRL] 配置已加载: {}", configPath);
+            NRLMod.LOGGER.info("[NRL] 配置已加载: " + configPath);
         } catch (Exception e) {
-            NRLMod.LOGGER.warn("[NRL] 配置文件读取失败, 使用默认值: {}", e.getMessage());
+            NRLMod.LOGGER.warning("[NRL] 配置文件读取失败, 使用默认值: " + e.getMessage());
         }
     }
 
     /**
      * 保存全部配置到 config/nrlmod.json。
      */
-    public static synchronized void save() {
-        if (configPath == null) return;
+    public static synchronized boolean save() {
+        if (configPath == null) return false;
         try {
             Map<String, Object> data = new LinkedHashMap<>();
             for (Map.Entry<String, ConfigValue<?>> entry : VALUES.entrySet()) {
@@ -159,9 +174,21 @@ public class NRLConfig {
             if (configPath.getParent() != null) {
                 Files.createDirectories(configPath.getParent());
             }
-            Files.writeString(configPath, GSON.toJson(data));
+            Path temp = Files.createTempFile(configPath.toAbsolutePath().getParent(), "nrlmod", ".tmp");
+            try {
+                Files.write(temp, GSON.toJson(data).getBytes(StandardCharsets.UTF_8));
+                try {
+                    Files.move(temp, configPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, configPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+            return true;
         } catch (Exception e) {
-            NRLMod.LOGGER.warn("[NRL] 配置保存失败: {}", e.getMessage());
+            NRLMod.LOGGER.warning("[NRL] 配置保存失败: " + e.getMessage());
+            return false;
         }
     }
 
@@ -170,19 +197,24 @@ public class NRLConfig {
      */
     @SuppressWarnings("unchecked")
     private static <T> T coerce(T defaultValue, Object raw) {
-        try {
-            if (defaultValue instanceof Integer) {
-                return (T) (Integer) ((Number) raw).intValue();
-            }
-            if (defaultValue instanceof Double) {
-                return (T) (Double) ((Number) raw).doubleValue();
-            }
-            if (defaultValue instanceof Boolean || defaultValue instanceof String) {
-                return (T) raw;
-            }
-            return (T) raw;
-        } catch (Exception e) {
-            return defaultValue;
+        if (raw instanceof Number) {
+            double n = ((Number) raw).doubleValue();
+            if (!Double.isFinite(n)) return defaultValue;
+            if (defaultValue instanceof Integer && n == (int) n) return (T) Integer.valueOf((int) n);
+            if (defaultValue instanceof Double) return (T) Double.valueOf(Math.max(0.1, Math.min(5.0, n)));
         }
+        return defaultValue.getClass().isInstance(raw) ? (T) raw : defaultValue;
+    }
+
+    /** 校验通过后一次性保存连接参数，避免输入框写出半套配置。 */
+    public static synchronized boolean saveConnection(ConnectionProfile profile) {
+        if (profile.error() != null) throw new IllegalArgumentException(profile.error());
+        SERVER_HOST.value = profile.host;
+        SERVER_UDP_PORT.value = Integer.parseInt(profile.port);
+        DEVICE_CALLSIGN.value = profile.callSign;
+        DEVICE_SSID.value = Integer.parseInt(profile.ssid);
+        DEVICE_DMRID.value = profile.dmrId;
+        DEVICE_PASSWORD.value = profile.password;
+        return save();
     }
 }

@@ -1,727 +1,463 @@
 package com.nrl.nrlmod.client;
 
+import com.nrl.nrlmod.NRLMod;
 import com.nrl.nrlmod.audio.AudioCapture;
 import com.nrl.nrlmod.audio.AudioPlayer;
+import com.nrl.nrlmod.config.ConnectionProfile;
 import com.nrl.nrlmod.config.NRLConfig;
-import com.nrl.nrlmod.network.NRLHttpClient;
 import com.nrl.nrlmod.network.NRLPacket;
 import com.nrl.nrlmod.network.NRLProtocol;
 import com.nrl.nrlmod.network.NRLUDPClient;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.logging.Level;
 
 /**
- * NRL 无线电管理器 (客户端核心)。
- * <p>
- * 统一管理 UDP 客户端和音频采集/播放,
- * 提供 PTT 发射、收听、群组切换等功能。
- * <p>
- * 服务器列表通过中心平台 HTTP 接口拉取 (公开, 无需登录),
- * 语音/频道/消息等功能全部走 UDP, 不依赖 Web 端口。
+ * 无线电会话。耗时的 DNS、音频设备和 HTTP 操作在后台执行。
+ * 所有回调检查所属会话，读界面只需读取不可变快照。
  */
-public class NRLRadioManager {
-
-    private static final Logger LOGGER = LoggerFactory.getLogger("NRL-RadioManager");
-    private static NRLRadioManager instance;
-
-    private NRLUDPClient udpClient;
-    private AudioCapture audioCapture;
-    private AudioPlayer audioPlayer;
-
-    // 当前说话者信息 (用于显示)
-    private volatile String currentSpeaker = "";
-    private volatile int currentSpeakerSsid = 0;
-    private volatile long lastVoiceTime = 0;
-
-    // 消息记录
-    private final List<TextMessage> messages = new CopyOnWriteArrayList<>();
-    // 在线设备列表 (从心跳包收集)
-    private final Map<String, OnlineDevice> onlineDevices = new ConcurrentHashMap<>();
-    // 群组列表 (从 UDP Type=7 响应获取)
-    private final List<GroupInfo> groups = new CopyOnWriteArrayList<>();
-    // 服务器列表 (从中心平台 /platform/list 拉取)
-    private final List<ServerInfo> serverList = new CopyOnWriteArrayList<>();
-    // 当前群组
-    private volatile int currentGroupId = 0;
-    private volatile String currentGroupName = "公共大厅";
-    // 实际使用的 SSID (可能被自动后缀递增)
-    private volatile int effectiveSsid = 1;
-    // 当前连接的服务器名 (用于 HUD 和 UI 高亮)
-    private volatile String currentServerName = "";
-    private volatile String currentServerHost = "";
-
-    // 服务器列表拉取限流: 最少间隔 30 秒
-    private static final long SERVER_LIST_MIN_INTERVAL_MS = 30000;
-    private volatile long lastFetchServerListTime = 0;
-    private volatile boolean serverListFetching = false;
-    // 群组列表刷新限流: 最少间隔 5 秒
-    private static final long GROUP_LIST_MIN_INTERVAL_MS = 5000;
-    private volatile long lastRefreshGroupListTime = 0;
-
-    // 连接状态
+public final class NRLRadioManager {
     public enum ConnectionState { DISCONNECTED, CONNECTING, CONNECTED }
+
+    private static final NRLRadioManager INSTANCE = new NRLRadioManager(
+            () -> new AudioPlayer(NRLConfig.AUDIO_OUTPUT_DEVICE.get()),
+            callback -> new AudioCapture(callback, NRLConfig.AUDIO_INPUT_DEVICE.get()));
+
+    private final Supplier<AudioPlayer> playerFactory;
+    private final Function<Consumer<byte[]>, AudioCapture> captureFactory;
+    private final ServerDirectory directory = new ServerDirectory();
+    private final Map<String, OnlineDevice> devices = new ConcurrentHashMap<>();
+    private final ArrayBlockingQueue<TextMessage> chat = new ArrayBlockingQueue<>(100);
+    private volatile List<TextMessage> messages = Collections.emptyList();
+    private volatile List<GroupInfo> groups = Collections.emptyList();
+
     private volatile ConnectionState state = ConnectionState.DISCONNECTED;
-    private volatile String statusMessage = "未连接";
+    private volatile String status = "status.disconnected";
+    private volatile long statusUntil;
+    private volatile NRLUDPClient udp;
+    private volatile AudioCapture capture;
+    private volatile AudioPlayer player;
+    private volatile boolean muted;
+    private volatile String serverName = "";
+    private volatile ConnectionProfile active;
+    private volatile GroupInfo group = new GroupInfo(0, "");
+    private volatile int pendingGroup = -1;
+    private volatile String speaker = "";
+    private volatile long lastVoiceTime;
+    private long lastGroupRefresh;
+    private long switchTime;
+    private long lastSsidChange;
+    private long session, inputRequest, outputRequest;
+    private volatile boolean pttRequested;
 
-    private NRLRadioManager() {}
-
-    public static NRLRadioManager getInstance() {
-        if (instance == null) {
-            instance = new NRLRadioManager();
-        }
-        return instance;
+    NRLRadioManager(Supplier<AudioPlayer> playerFactory, Function<Consumer<byte[]>, AudioCapture> captureFactory) {
+        this.playerFactory = playerFactory;
+        this.captureFactory = captureFactory;
     }
 
-    // ========== 连接管理 ==========
+    public static NRLRadioManager getInstance() { return INSTANCE; }
 
-    /**
-     * 连接到 NRLLink 服务器 (纯 UDP)。
-     * 流程:
-     * 1. 创建 UDP 客户端
-     * 2. 连接 UDP 发送心跳
-     * 3. SSID 自动后缀: 检测冲突并递增
-     * 4. 拉取服务器列表 (中心平台, 不依赖本服务器)
-     * 5. 拉取群组列表 (UDP Type=7)
-     */
     public CompletableFuture<Void> connect() {
-        if (state != ConnectionState.DISCONNECTED) {
+        return connect(ConnectionProfile.current(), "");
+    }
+
+    /** 在发起连接时冻结整套配置，后续编辑不会改变已经建立的会话。 */
+    public synchronized CompletableFuture<Void> connect(ConnectionProfile profile, String name) {
+        if (profile.error() != null) {
+            status = profile.error();
             return CompletableFuture.completedFuture(null);
         }
-
+        if (state != ConnectionState.DISCONNECTED) disconnect();
+        long attempt = ++session;
+        active = profile;
+        serverName = name.isEmpty() ? profile.host : name;
         state = ConnectionState.CONNECTING;
-        statusMessage = "正在连接...";
-
-        String host = NRLConfig.SERVER_HOST.get();
-        int udpPort = NRLConfig.SERVER_UDP_PORT.get();
-        String callSign = NRLConfig.DEVICE_CALLSIGN.get();
-        int ssid = NRLConfig.DEVICE_SSID.get();
-        String dmrid = NRLConfig.DEVICE_DMRID.get();
-        String password = NRLConfig.DEVICE_PASSWORD.get();
-
+        statusUntil = 0;
+        status = "status.connecting";
+        muted = NRLConfig.AUDIO_MUTED_ON_START.get();
         return CompletableFuture.runAsync(() -> {
             try {
-                currentServerHost = host;
-                if (currentServerName.isEmpty()) {
-                    currentServerName = host;
+                NRLUDPClient client = new NRLUDPClient(profile.host, Integer.parseInt(profile.port),
+                        profile.callSign, Integer.parseInt(profile.ssid), Integer.parseInt(profile.dmrId), profile.password);
+                synchronized (this) {
+                    if (attempt != session) return;
+                    udp = client;
+                    client.setPacketReceiver(packet -> receive(client, packet));
+                    if (!client.connect()) {
+                        disconnect();
+                        status = "error.connect";
+                        return;
+                    }
+                    state = ConnectionState.CONNECTED;
+                    status = "status.connected";
+                    int initial = NRLConfig.DEFAULT_GROUP_ID.get();
+                    if (initial > 0 && client.switchGroup(initial)) {
+                        pendingGroup = initial;
+                        switchTime = System.currentTimeMillis();
+                    }
+                    refreshGroupList();
+                    directory.refresh();
+                    reloadOutput();
                 }
-
-                // 创建 UDP 客户端
-                int dmridInt;
-                try {
-                    dmridInt = Integer.parseInt(dmrid);
-                } catch (NumberFormatException e) {
-                    dmridInt = 0;
+            } catch (RuntimeException failure) {
+                synchronized (this) {
+                    if (attempt != session) return;
+                    disconnect();
+                    status = "error.connect";
+                    NRLMod.LOGGER.log(Level.WARNING, "[NRL] 连接失败", failure);
                 }
-
-                effectiveSsid = ssid;
-
-                udpClient = new NRLUDPClient(host, udpPort, callSign, effectiveSsid, dmridInt, password);
-                udpClient.setPacketReceiver(this::handleReceivedPacket);
-
-                if (!udpClient.connect()) {
-                    state = ConnectionState.DISCONNECTED;
-                    statusMessage = "连接失败: UDP 连接错误";
-                    return;
-                }
-
-                state = ConnectionState.CONNECTED;
-                statusMessage = "已连接 (UDP)";
-                currentGroupId = NRLConfig.DEFAULT_GROUP_ID.get();
-
-                // 初始化音频
-                initAudio();
-
-                // SSID 自动后缀: 等待几秒收集心跳后检查冲突
-                if (NRLConfig.DEVICE_SSID_AUTO_SUFFIX.get()) {
-                    scheduleSsidAutoSuffixCheck(callSign, ssid);
-                }
-
-                // 异步拉取服务器列表 (中心平台公开接口, 不依赖本服务器)
-                fetchServerList();
-
-                // 异步拉取群组列表 (UDP)
-                refreshGroupList();
-
-            } catch (Exception e) {
-                state = ConnectionState.DISCONNECTED;
-                statusMessage = "连接异常: " + e.getMessage();
-                LOGGER.error("[NRL] 连接失败", e);
             }
         });
     }
 
-    /**
-     * SSID 自动后缀递增检查。
-     * 连接后等待 3 秒收集心跳包, 如果发现相同呼号-SSID 的其他设备已在线,
-     * 则自动递增 SSID 并重新连接。
-     */
-    private void scheduleSsidAutoSuffixCheck(String callSign, int originalSsid) {
-        Thread checker = new Thread(() -> {
-            try {
-                Thread.sleep(3000);
-            } catch (InterruptedException e) {
-                return;
-            }
-
-            int conflictCount = 0;
-            for (OnlineDevice d : onlineDevices.values()) {
-                if (d.callSign.equalsIgnoreCase(callSign) && d.ssid == effectiveSsid) {
-                    conflictCount++;
-                }
-            }
-
-            if (conflictCount > 1) {
-                int newSsid = effectiveSsid + 1;
-                if (newSsid > 255) newSsid = 1;
-                LOGGER.info("[NRL] SSID 冲突! {}-{} 已被占用, 自动递增为 {}",
-                        callSign, effectiveSsid, newSsid);
-                effectiveSsid = newSsid;
-
-                if (udpClient != null) {
-                    udpClient.updateDeviceInfo(callSign, effectiveSsid,
-                            Integer.parseInt(NRLConfig.DEVICE_DMRID.get()),
-                            NRLConfig.DEVICE_PASSWORD.get());
-                    udpClient.sendHeartbeat();
-                }
-
-                statusMessage = "已连接 SSID:" + effectiveSsid + " (自动后缀)";
-            }
-        }, "NRL-SSID-Check");
-        checker.setDaemon(true);
-        checker.start();
-    }
-
-    /**
-     * 从中心平台拉取服务器列表 (公开接口, 无需登录)。
-     * <p>
-     * 限流: 最少间隔 30 秒, 避免频繁请求。
-     * 该接口访问 https://nrlptt.com/platform/list, 与本服务器无关。
-     */
-    public void fetchServerList() {
-        long now = System.currentTimeMillis();
-        if (serverListFetching || (now - lastFetchServerListTime) < SERVER_LIST_MIN_INTERVAL_MS) {
-            return;
-        }
-        serverListFetching = true;
-        lastFetchServerListTime = now;
-
-        // 中心平台公开接口, 使用 HTTPS, 不依赖本服务器 Web 端口
-        NRLHttpClient platClient = new NRLHttpClient(NRLConfig.PLATFORM_HOST.get(), 443, true);
-
-        platClient.getPlatformServerList(NRLConfig.PLATFORM_HOST.get()).thenAccept(json -> {
-            if (json != null && json.has("code")
-                    && json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS
-                    && json.has("data") && json.get("data").isJsonObject()) {
-                serverList.clear();
-                var data = json.getAsJsonObject("data");
-                var items = data.has("items") && data.get("items").isJsonArray()
-                        ? data.getAsJsonArray("items") : new com.google.gson.JsonArray();
-                for (var e : items) {
-                    var obj = e.getAsJsonObject();
-                    String name = obj.has("name") ? obj.get("name").getAsString() : "";
-                    String shost = obj.has("host") ? obj.get("host").getAsString() : "";
-                    String sport = obj.has("port") ? obj.get("port").getAsString() : "60050";
-                    int online = obj.has("online") ? obj.get("online").getAsInt() : 0;
-                    int total = obj.has("total") ? obj.get("total").getAsInt() : 0;
-                    serverList.add(new ServerInfo(name, shost, sport, online, total));
-                }
-                LOGGER.info("[NRL] 服务器列表拉取成功: {} 个服务器", serverList.size());
-                statusMessage = "服务器列表已刷新: " + serverList.size() + " 个";
-                return;
-            }
-            throw new IllegalStateException("服务器列表响应无效");
-        }).exceptionally(ex -> {
-            LOGGER.warn("[NRL] 服务器列表拉取失败: {}", ex.getMessage());
-
-            // 兜底: 用当前配置的服务器地址作为唯一条目
-            if (serverList.isEmpty()) {
-                String h = NRLConfig.SERVER_HOST.get();
-                String p = String.valueOf(NRLConfig.SERVER_UDP_PORT.get());
-                serverList.add(new ServerInfo("当前配置服务器", h, p, 0, 0));
-                statusMessage = "服务器列表拉取失败, 使用当前配置: " + h;
-            }
-            return null;
-        }).whenComplete((v, ex) -> {
-            serverListFetching = false;
-        });
-    }
-
-    /**
-     * 选择一个服务器并重新连接。
-     */
-    public void selectServer(String host, String port) {
-        selectServer(host, port, "");
-    }
-
-    /**
-     * 选择一个服务器并重新连接, 同时记录服务器名用于 UI 显示。
-     */
-    public void selectServer(String host, String port, String name) {
-        NRLConfig.SERVER_HOST.set(host);
-        try {
-            NRLConfig.SERVER_UDP_PORT.set(Integer.parseInt(port));
-        } catch (NumberFormatException ignored) {}
-        currentServerName = name.isEmpty() ? host : name;
-        currentServerHost = host;
-
-        // 清空旧服务器的数据, 避免跨服务器显示脏数据
-        messages.clear();
-        onlineDevices.clear();
-        groups.clear();
-
-        disconnect();
-        connect();
-    }
-
-    /**
-     * 断开连接。
-     */
-    public void disconnect() {
-        if (audioCapture != null) {
-            audioCapture.close();
-            audioCapture = null;
-        }
-        if (audioPlayer != null) {
-            audioPlayer.close();
-            audioPlayer = null;
-        }
-        if (udpClient != null) {
-            udpClient.disconnect();
-            udpClient = null;
-        }
+    public synchronized void disconnect() {
+        session++;
+        outputRequest++;
+        stopPTT();
+        if (udp != null) udp.disconnect();
+        udp = null;
+        if (player != null) player.close();
+        player = null;
+        muted = false;
         state = ConnectionState.DISCONNECTED;
-        statusMessage = "已断开";
-        onlineDevices.clear();
-        groups.clear();
-        messages.clear();
-        currentServerName = "";
-        currentServerHost = "";
+        statusUntil = 0;
+        status = "status.disconnected";
+        active = null;
+        serverName = "";
+        group = new GroupInfo(0, "");
+        pendingGroup = -1;
+        speaker = "";
+        lastVoiceTime = lastGroupRefresh = lastSsidChange = 0;
+        messages = Collections.emptyList();
+        groups = Collections.emptyList();
+        devices.clear();
+        chat.clear();
     }
 
-    // ========== 音频初始化 ==========
+    /** 切换设备时，过期的打开请求不能替换当前设备。 */
+    public synchronized void reloadOutput() {
+        if (!isConnected()) return;
+        long request = ++outputRequest;
+        if (player != null) player.close();
+        player = null;
+        CompletableFuture.runAsync(() -> {
+            AudioPlayer candidate = playerFactory.get();
+            boolean installed = false;
+            try {
+                boolean ready = candidate.open();
+                synchronized (this) {
+                    if (request != outputRequest || !ready) return;
+                    candidate.setMuted(muted);
+                    candidate.startPlayback();
+                    player = candidate;
+                    installed = true;
+                }
+            } catch (RuntimeException failure) {
+                NRLMod.LOGGER.log(Level.WARNING, "[NRL] 音频输出不可用", failure);
+            } finally {
+                if (!installed) candidate.close();
+            }
+        });
+    }
 
-    private void initAudio() {
-        String inputDevice = NRLConfig.AUDIO_INPUT_DEVICE.get();
-        String outputDevice = NRLConfig.AUDIO_OUTPUT_DEVICE.get();
+    /** 仅按下 PTT 才申请麦克风。释放、失焦或断开时取消尚未完成的打开请求。 */
+    public synchronized void startPTT() {
+        if (!isOnline() || pendingGroup >= 0 || pttRequested) return;
+        pttRequested = true;
+        long request = ++inputRequest;
+        CompletableFuture.runAsync(() -> {
+            AudioCapture candidate = captureFactory.apply(frame -> transmit(request, frame));
+            boolean installed = false;
+            try {
+                synchronized (this) {
+                    if (request != inputRequest) return;
+                }
+                boolean ready = candidate.open();
+                synchronized (this) {
+                    if (request != inputRequest) return;
+                    if (!ready) {
+                        announce("error.microphone");
+                        return;
+                    }
+                    candidate.setPTT(true);
+                    capture = candidate;
+                    installed = true;
+                }
+            } catch (RuntimeException failure) {
+                synchronized (this) {
+                    if (request == inputRequest) announce("error.microphone");
+                }
+                NRLMod.LOGGER.log(Level.WARNING, "[NRL] 麦克风不可用", failure);
+            } finally {
+                if (!installed) candidate.close();
+            }
+        });
+    }
 
-        audioPlayer = new AudioPlayer(outputDevice.isEmpty() ? null : outputDevice);
-        if (audioPlayer.open()) {
-            audioPlayer.setMuted(NRLConfig.AUDIO_MUTED_ON_START.get());
-            audioPlayer.startPlayback();
+    private synchronized void transmit(long request, byte[] frame) {
+        if (inputRequest == request && isPTTActive() && udp != null) udp.sendVoiceG711(frame, true);
+    }
+
+    public synchronized void stopPTT() {
+        pttRequested = false;
+        inputRequest++;
+        if (capture == null) return;
+        AudioCapture old = capture;
+        capture = null;
+        old.close();
+        if (udp != null) udp.sendVoiceG711(new byte[0], false);
+        status = "status.connected";
+    }
+
+    public synchronized void toggleMute() {
+        if (!isConnected()) return;
+        muted = !muted;
+        if (player != null) player.setMuted(muted);
+        announce(muted ? "status.muted" : "status.listening");
+    }
+
+    public boolean fetchServerList() { return directory.refresh(); }
+    public boolean isFetchingServers() { return directory.isFetching(); }
+    public boolean serverListFailed() { return directory.hasFailed(); }
+    public List<ServerInfo> getServerList() { return directory.entries(); }
+
+    public boolean isCurrentServer(String host, String port) {
+        ConnectionProfile profile = active;
+        return isOnline() && profile != null && profile.host.equalsIgnoreCase(host)
+                && ConnectionProfile.inRange(port, 1, 65535) && Integer.parseInt(profile.port) == Integer.parseInt(port);
+    }
+
+    public synchronized boolean refreshGroupList() {
+        long now = System.currentTimeMillis();
+        if (!isConnected() || now - lastGroupRefresh < 5000) return false;
+        lastGroupRefresh = now;
+        udp.requestGroupList();
+        return true;
+    }
+
+    public synchronized void switchGroup(int id) {
+        if (!isOnline() || id < 0 || pendingGroup >= 0) return;
+        stopPTT();
+        if (!udp.switchGroup(id)) return;
+        pendingGroup = id;
+        switchTime = System.currentTimeMillis();
+    }
+
+    /** 客户端线程定期清理过期状态。 */
+    public synchronized void tick() {
+        long now = System.currentTimeMillis();
+        if (pendingGroup >= 0 && now - switchTime >= NRLProtocol.ONLINE_TIMEOUT_MS) {
+            pendingGroup = -1;
+            announce("error.switch");
         }
-
-        audioCapture = new AudioCapture(this::handleAudioFrame, inputDevice.isEmpty() ? null : inputDevice);
-        audioCapture.open();
+        if (pttRequested && !isOnline()) stopPTT();
+        devices.values().removeIf(device -> !device.isOnline());
     }
 
-    /**
-     * 麦克风采集到的 G.711 帧回调 → 通过 UDP 发送。
-     */
-    private void handleAudioFrame(byte[] g711Frame) {
-        if (udpClient != null && udpClient.isConnected()) {
-            udpClient.sendVoiceG711(g711Frame, true);
-        }
+    /** 发送失败时返回 false，界面保留输入草稿。 */
+    public synchronized boolean sendTextMessage(String text) {
+        if (text.trim().isEmpty() || pendingGroup >= 0 || !isOnline() || !udp.sendTextMessage(text)) return false;
+        append(new TextMessage(active.callSign, text, TextMessage.SELF));
+        return true;
     }
 
-    // ========== 接收处理 ==========
-
-    /**
-     * 处理接收到的 NRL 报文。
-     */
-    private void handleReceivedPacket(NRLPacket pkt) {
-        int type = pkt.getType() & 0xFF;
-        switch (type) {
+    private synchronized void receive(NRLUDPClient source, NRLPacket packet) {
+        if (udp != source || !isConnected()) return;
+        byte[] data = packet.getData();
+        switch (packet.getType() & 255) {
             case NRLProtocol.TYPE_VOICE_G711:
             case NRLProtocol.TYPE_SERVER_VOICE:
-                handleVoicePacket(pkt);
+                String who = packet.getCallSignStr() + "-" + packet.getSsid();
+                if (data.length == 0) {
+                    if (who.equals(speaker)) speaker = "";
+                    break;
+                }
+                if (!who.equals(speaker) && player != null) player.clearQueue();
+                speaker = who;
+                lastVoiceTime = System.currentTimeMillis();
+                if (player != null && !muted) player.offerFrame(data);
                 break;
             case NRLProtocol.TYPE_TEXT_MESSAGE:
-                handleTextMessage(pkt);
+                receiveText(packet);
                 break;
             case NRLProtocol.TYPE_HEARTBEAT:
-                handleHeartbeat(pkt);
+                heartbeat(source, packet);
                 break;
             case NRLProtocol.TYPE_DEVICE_OP:
-                handleDeviceOp(pkt);
+                if (data.length > 0 && data[0] == NRLProtocol.OP_GET_GROUP_LIST) {
+                    groups = parseGroups(new String(data, 1, data.length - 1, StandardCharsets.UTF_8));
+                    for (GroupInfo item : groups) {
+                        if (item.id == group.id) group = item;
+                    }
+                }
                 break;
             default:
                 break;
         }
     }
 
-    /**
-     * 处理语音包 → 播放。
-     */
-    private void handleVoicePacket(NRLPacket pkt) {
-        byte[] voiceData = pkt.getData();
-        if (voiceData == null || voiceData.length == 0) return;
-
-        String speaker = pkt.getCallSignStr();
-        int ssid = pkt.getSsid();
-        long now = System.currentTimeMillis();
-
-        if (!speaker.equals(currentSpeaker) || ssid != currentSpeakerSsid) {
-            currentSpeaker = speaker;
-            currentSpeakerSsid = ssid;
-            if (audioPlayer != null) {
-                audioPlayer.clearQueue();
+    private void receiveText(NRLPacket packet) {
+        String raw = new String(packet.getData(), StandardCharsets.UTF_8);
+        String content = NRLPacket.parseTextMessage(packet.getData());
+        String sender = packet.getCallSignStr();
+        // [text]123,hello 是普通聊天。只让服务器的频道回执更新当前频道。
+        boolean server = packet.getDevModel() == NRLProtocol.DEVMODEL_SERVER;
+        boolean control = (server || pendingGroup >= 0) && raw.equals(content)
+                || server && raw.startsWith(NRLProtocol.MSG_PREFIX_TEXT);
+        int comma = content.indexOf(',');
+        if (control && comma > 0 && comma + 1 < content.length()
+                && ConnectionProfile.inRange(content.substring(0, comma), 0, Integer.MAX_VALUE)) {
+            int id = Integer.parseInt(content.substring(0, comma));
+            if (id == pendingGroup || (server && pendingGroup < 0)) {
+                group = new GroupInfo(id, content.substring(comma + 1).trim());
+                pendingGroup = -1;
+                announce("status.switched");
+                append(new TextMessage("", id + " " + group.name, TextMessage.SYSTEM));
+                return;
             }
         }
-        lastVoiceTime = now;
-
-        if (audioPlayer != null && audioPlayer.isPlaying() && !audioPlayer.isMuted()) {
-            audioPlayer.offerFrame(voiceData);
+        boolean self = sender.equalsIgnoreCase(active.callSign) && packet.getSsid() == udp.getSsid();
+        if (self && !messages.isEmpty()) {
+            TextMessage last = messages.get(messages.size() - 1);
+            if (last.isSelf() && last.content.equals(content) && System.currentTimeMillis() - last.timestamp < 3000) return;
         }
+        append(new TextMessage(sender, content, self ? TextMessage.SELF : TextMessage.NORMAL));
     }
 
-    /**
-     * 处理文本消息。
-     */
-    private void handleTextMessage(NRLPacket pkt) {
-        String sender = pkt.getCallSignStr();
-        String content = NRLPacket.parseTextMessage(pkt.getData());
-
-        // 检查是否为群组切换响应 (格式: "groupId,groupName")
-        if (content.contains(",")) {
-            String[] parts = content.split(",", 2);
-            try {
-                int groupId = Integer.parseInt(parts[0]);
-                String groupName = parts[1];
-                currentGroupId = groupId;
-                currentGroupName = groupName;
-                statusMessage = "群组: " + groupName;
-                addSystemMessage("已切换到频道: " + groupName + " (ID:" + groupId + ")");
-            } catch (NumberFormatException e) {
-                addTextMessage(sender, content);
-            }
-        } else {
-            addTextMessage(sender, content);
-        }
+    private void append(TextMessage message) {
+        int start = Math.max(0, messages.size() - 99);
+        List<TextMessage> snapshot = new ArrayList<>(messages.subList(start, messages.size()));
+        snapshot.add(message);
+        messages = Collections.unmodifiableList(snapshot);
+        if (!message.isSystem()) chat.offer(message);
     }
 
-    private void addTextMessage(String sender, String content) {
-        boolean isSelf = sender.equalsIgnoreCase(NRLConfig.DEVICE_CALLSIGN.get());
-        messages.add(new TextMessage(sender, content, System.currentTimeMillis(),
-                isSelf ? TextMessage.TYPE_SELF : TextMessage.TYPE_NORMAL));
-        while (messages.size() > 100) {
-            messages.remove(0);
-        }
+    /** 聊天通知只由游戏线程消费。 */
+    public synchronized TextMessage pollChat() { return chat.poll(); }
 
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) {
-            mc.player.sendSystemMessage(
-                    Component.literal("[NRL] " + sender + ": " + content));
-        }
-    }
-
-    private void addSystemMessage(String content) {
-        messages.add(new TextMessage("", content, System.currentTimeMillis(), TextMessage.TYPE_SYSTEM));
-        while (messages.size() > 100) {
-            messages.remove(0);
-        }
-    }
-
-    /**
-     * 处理心跳 → 更新在线设备列表。
-     */
-    private void handleHeartbeat(NRLPacket pkt) {
-        String callSign = pkt.getCallSignStr();
-        int ssid = pkt.getSsid();
-        String key = callSign + "-" + ssid;
-
-        OnlineDevice dev = onlineDevices.get(key);
-        if (dev == null) {
-            dev = new OnlineDevice(callSign, ssid, pkt.getDevModel(), System.currentTimeMillis());
-            onlineDevices.put(key, dev);
-        } else {
-            dev.lastSeen = System.currentTimeMillis();
-        }
-    }
-
-    /**
-     * 处理设备操作响应 (群组列表等)。
-     */
-    private void handleDeviceOp(NRLPacket pkt) {
-        if (pkt.getData() == null || pkt.getData().length == 0) return;
-        byte subtype = pkt.getData()[0];
-        if (subtype == NRLProtocol.OP_GET_GROUP_LIST && pkt.getData().length > 1) {
-            String csv = new String(pkt.getData(), 1, pkt.getData().length - 1);
-            parseGroupListCsv(csv);
-        }
-    }
-
-    private void parseGroupListCsv(String csv) {
-        groups.clear();
+    static List<GroupInfo> parseGroups(String csv) {
+        Map<Integer, GroupInfo> result = new LinkedHashMap<>();
         for (String line : csv.split("\n")) {
-            line = line.trim();
-            if (line.isEmpty()) continue;
             String[] parts = line.split(",", 2);
-            if (parts.length == 2) {
-                try {
-                    int id = Integer.parseInt(parts[0].trim());
-                    groups.add(new GroupInfo(id, parts[1].trim()));
-                } catch (NumberFormatException ignored) {
-                }
-            }
+            if (parts.length != 2 || !ConnectionProfile.inRange(parts[0].trim(), 0, Integer.MAX_VALUE)) continue;
+            int id = Integer.parseInt(parts[0].trim());
+            String name = parts[1].trim();
+            if (!name.isEmpty()) result.put(id, new GroupInfo(id, name));
         }
+        return Collections.unmodifiableList(new ArrayList<>(result.values()));
     }
 
-    // ========== PTT (按键发射) ==========
-
-    /**
-     * 开始 PTT 发射。
-     */
-    public void startPTT() {
-        if (!isConnected()) return;
-        if (audioCapture != null) {
-            audioCapture.setPTT(true);
-            statusMessage = "发射中...";
-        }
-    }
-
-    /**
-     * 停止 PTT 发射。
-     * 发送一个 status=0 (PTT=0) 的空语音包, 通知服务器发射结束。
-     */
-    public void stopPTT() {
-        if (audioCapture != null) {
-            audioCapture.setPTT(false);
-            statusMessage = isOnline() ? "在线" : "连接中";
-        }
-        // 发送 PTT 结束信号: 一个 status=0 的空语音包
-        if (udpClient != null && udpClient.isConnected()) {
-            udpClient.sendVoiceG711(new byte[0], false);
-        }
-    }
-
-    /**
-     * 切换静音 (收听)。
-     */
-    public void toggleMute() {
-        if (audioPlayer != null) {
-            boolean muted = !audioPlayer.isMuted();
-            audioPlayer.setMuted(muted);
-            statusMessage = muted ? "已静音" : "收听中";
-        }
-    }
-
-    // ========== 群组管理 ==========
-
-    public void switchGroup(int groupId) {
-        currentGroupId = groupId;
-        for (var g : groups) {
-            if (g.id == groupId) {
-                currentGroupName = g.name;
+    private void heartbeat(NRLUDPClient source, NRLPacket packet) {
+        String call = packet.getCallSignStr();
+        if (call.isEmpty()) return;
+        devices.put(call + "-" + packet.getSsid(), new OnlineDevice(System.currentTimeMillis()));
+        if (!NRLConfig.DEVICE_SSID_AUTO_SUFFIX.get() || !call.equalsIgnoreCase(active.callSign)
+                || source.getSsid() != packet.getSsid()) return;
+        int id = Integer.parseInt(active.dmrId);
+        // 回显自身心跳不是冲突。不同设备型号或不同 DMR ID 才是可确认的冲突。
+        if (packet.getDevModel() == NRLProtocol.DEVMODEL_MC_CLIENT && packet.getDmrid() == id) return;
+        long now = System.currentTimeMillis();
+        if (now - lastSsidChange < 3000) return;
+        int next = source.getSsid();
+        for (int i = 0; i < 255; i++) {
+            next = next % 255 + 1;
+            if (!devices.containsKey(call + "-" + next)) {
+                source.updateDeviceInfo(active.callSign, next, id, active.password);
+                source.sendHeartbeat();
+                lastSsidChange = now;
+                announce("status.ssid");
                 break;
             }
         }
-        if (udpClient != null) {
-            udpClient.switchGroup(groupId);
-        }
-        statusMessage = "频道: " + currentGroupName + " (ID:" + groupId + ")";
     }
 
-    /**
-     * 刷新群组列表 (通过 UDP Type=7 请求)。
-     * 限流: 最少间隔 5 秒。
-     */
-    public void refreshGroupList() {
-        if (udpClient == null) {
-            statusMessage = "请先连接服务器";
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - lastRefreshGroupListTime < GROUP_LIST_MIN_INTERVAL_MS) {
-            return;
-        }
-        lastRefreshGroupListTime = now;
-        udpClient.requestGroupList();
+    public ConnectionState getState() { return state; }
+    private void announce(String key) {
+        statusUntil = System.currentTimeMillis() + 4000;
+        status = key;
     }
 
-    // ========== 发送文本消息 ==========
-
-    public void sendTextMessage(String text) {
-        if (udpClient != null && udpClient.isConnected()) {
-            udpClient.sendTextMessage(text);
-            addTextMessage(NRLConfig.DEVICE_CALLSIGN.get(), text);
-        }
+    public String getStatusKey() {
+        if (isPTTActive()) return "status.transmit";
+        if (pendingGroup >= 0) return "status.switching";
+        if (isConnected() && System.currentTimeMillis() >= statusUntil) return "status.connected";
+        return status;
     }
 
-    // ========== 状态查询 ==========
+    public boolean isConnected() { return state == ConnectionState.CONNECTED; }
+    public boolean isMuted() { return muted; }
+    public boolean isPTTRequested() { return pttRequested; }
+    public boolean hasOutput() { return player != null; }
+    public String getCurrentServerName() { return serverName; }
+    public String getCurrentSpeaker() { return System.currentTimeMillis() - lastVoiceTime < 500 ? speaker : ""; }
+    public List<TextMessage> getMessages() { return messages; }
+    public List<GroupInfo> getGroups() { return groups; }
+    public GroupInfo getGroup() { return group; }
+    public int getPendingGroup() { return pendingGroup; }
+    public int getOnlineCount() { return devices.size(); }
 
-    public boolean isConnected() {
-        return state == ConnectionState.CONNECTED;
+    public String getIdentity() {
+        ConnectionProfile profile = active;
+        NRLUDPClient client = udp;
+        if (profile == null) return "";
+        return profile.callSign + "-" + (client == null ? profile.ssid : client.getSsid());
     }
 
     public boolean isOnline() {
-        return udpClient != null && udpClient.isOnline();
+        NRLUDPClient client = udp;
+        return client != null && client.isOnline();
     }
 
     public boolean isPTTActive() {
-        return audioCapture != null && audioCapture.isPTTActive();
-    }
-
-    public boolean isMuted() {
-        return audioPlayer != null && audioPlayer.isMuted();
-    }
-
-    public ConnectionState getState() {
-        return state;
-    }
-
-    public String getStatusMessage() {
-        return statusMessage;
-    }
-
-    public String getCurrentSpeaker() {
-        long elapsed = System.currentTimeMillis() - lastVoiceTime;
-        if (elapsed > 500) return "";
-        return currentSpeaker;
-    }
-
-    public int getCurrentSpeakerSsid() {
-        return currentSpeakerSsid;
-    }
-
-    public List<TextMessage> getMessages() {
-        return messages;
-    }
-
-    public Map<String, OnlineDevice> getOnlineDevices() {
-        return onlineDevices;
-    }
-
-    public List<GroupInfo> getGroups() {
-        return groups;
-    }
-
-    public List<ServerInfo> getServerList() {
-        return serverList;
-    }
-
-    public int getEffectiveSsid() {
-        return effectiveSsid;
-    }
-
-    public int getCurrentGroupId() {
-        return currentGroupId;
-    }
-
-    public String getCurrentGroupName() {
-        return currentGroupName;
-    }
-
-    public String getCurrentServerName() {
-        return currentServerName;
-    }
-
-    public String getCurrentServerHost() {
-        return currentServerHost;
-    }
-
-    /**
-     * 判断给定的服务器是否是当前正在连接的服务器。
-     */
-    public boolean isCurrentServer(String host, String port) {
-        if (host == null || host.isEmpty()) return false;
-        boolean hostMatch = host.equalsIgnoreCase(currentServerHost)
-                || host.equalsIgnoreCase(NRLConfig.SERVER_HOST.get());
-        if (!port.isEmpty()) {
-            try {
-                return hostMatch && Integer.parseInt(port) == NRLConfig.SERVER_UDP_PORT.get();
-            } catch (NumberFormatException ignored) {}
-        }
-        return hostMatch;
-    }
-
-    /**
-     * 根据服务器列表查找名称, 若找不到返回 host 作为名称。
-     */
-    public String findServerName(String host, String port) {
-        for (var s : serverList) {
-            if (s.host.equalsIgnoreCase(host)) {
-                return s.name;
-            }
-        }
-        return host;
+        AudioCapture current = capture;
+        return current != null && current.isPTTActive();
     }
 
     public long getPacketsSent() {
-        return udpClient != null ? udpClient.getPacketsSent() : 0;
+        NRLUDPClient client = udp;
+        return client == null ? 0 : client.getPacketsSent();
     }
 
     public long getPacketsReceived() {
-        return udpClient != null ? udpClient.getPacketsReceived() : 0;
+        NRLUDPClient client = udp;
+        return client == null ? 0 : client.getPacketsReceived();
     }
 
-    // ========== 内部数据类 ==========
+    public static final class TextMessage {
+        static final int NORMAL = 0, SELF = 1, SYSTEM = 2;
+        public final String sender, content;
+        public final long timestamp = System.currentTimeMillis();
+        private final int type;
 
-    public static class TextMessage {
-        public static final int TYPE_NORMAL = 0;
-        public static final int TYPE_SELF = 1;
-        public static final int TYPE_SYSTEM = 2;
-
-        public final String sender;
-        public final String content;
-        public final long timestamp;
-        public final int type;
-
-        public TextMessage(String sender, String content, long timestamp) {
-            this(sender, content, timestamp, TYPE_NORMAL);
-        }
-
-        public TextMessage(String sender, String content, long timestamp, int type) {
+        TextMessage(String sender, String content, int type) {
             this.sender = sender;
             this.content = content;
-            this.timestamp = timestamp;
             this.type = type;
         }
 
-        public boolean isSelf() { return type == TYPE_SELF; }
-        public boolean isSystem() { return type == TYPE_SYSTEM; }
+        public boolean isSelf() { return type == SELF; }
+        public boolean isSystem() { return type == SYSTEM; }
     }
 
-    public static class OnlineDevice {
-        public final String callSign;
-        public final int ssid;
-        public final int devModel;
-        public volatile long lastSeen;
+    private static final class OnlineDevice {
+        private final long lastSeen;
 
-        public OnlineDevice(String callSign, int ssid, int devModel, long lastSeen) {
-            this.callSign = callSign;
-            this.ssid = ssid;
-            this.devModel = devModel;
-            this.lastSeen = lastSeen;
-        }
-
-        public boolean isOnline() {
-            return System.currentTimeMillis() - lastSeen < NRLProtocol.ONLINE_TIMEOUT_MS;
-        }
-
-        public String getKey() {
-            return callSign + "-" + ssid;
-        }
-
-        public String getLastSeenText() {
-            long elapsed = (System.currentTimeMillis() - lastSeen) / 1000;
-            if (elapsed < 5) return "刚刚";
-            if (elapsed < 60) return elapsed + "秒前";
-            if (elapsed < 3600) return (elapsed / 60) + "分钟前";
-            return (elapsed / 3600) + "小时前";
-        }
+        OnlineDevice(long lastSeen) { this.lastSeen = lastSeen; }
+        boolean isOnline() { return System.currentTimeMillis() - lastSeen < NRLProtocol.ONLINE_TIMEOUT_MS; }
     }
 
-    public static class GroupInfo {
+    public static final class GroupInfo {
         public final int id;
         public final String name;
 
@@ -731,12 +467,9 @@ public class NRLRadioManager {
         }
     }
 
-    public static class ServerInfo {
-        public final String name;
-        public final String host;
-        public final String port;
-        public final int onlineCount;
-        public final int totalCount;
+    public static final class ServerInfo {
+        public final String name, host, port;
+        public final int onlineCount, totalCount;
 
         public ServerInfo(String name, String host, String port, int onlineCount, int totalCount) {
             this.name = name;
@@ -744,14 +477,6 @@ public class NRLRadioManager {
             this.port = port;
             this.onlineCount = onlineCount;
             this.totalCount = totalCount;
-        }
-
-        public String getDisplayText() {
-            return name + " | " + host + ":" + port + " | 在线 " + onlineCount + "/" + totalCount;
-        }
-
-        public String getShortDisplay() {
-            return name + " (" + onlineCount + "/" + totalCount + ")";
         }
     }
 }

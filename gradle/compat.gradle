@@ -1,0 +1,52 @@
+// 仅选择与该 Minecraft 客户端签名对应的薄适配器。共用界面、连接和音频逻辑不依赖游戏映射。
+def mc = project.minecraft_version
+def parts = mc.tokenize('.').collect { it as int }
+int release = parts[0] * 10000 + parts[1] * 100 + (parts.size() > 2 ? parts[2] : 0)
+
+def adapter = { String name -> sourceSets.main.java.srcDir("src/compat/${name}") }
+if (release < 11400) {
+    adapter('ornithe')
+    adapter(release < 10300 ? 'chat-initial' : release < 10700 ? 'chat-string' : 'chat-text')
+    adapter(release == 10000 ? 'font-10' : 'locale')
+    if (release < 11300) {
+        adapter('lwjgl2')
+        adapter(release < 10700 ? 'keys-initial' : 'keys-lwjgl2')
+        adapter(release < 10703 ? 'window-options' : release < 10802 ? 'window-sized' : 'window')
+    } else {
+        adapter('glfw')
+        adapter('glfw-13')
+    }
+    sourceSets.main.java.srcDir('src/legacy/java')
+    sourceSets.main.resources.srcDir('src/ornithe/resources')
+    return
+}
+if (release < 11404) {
+    adapter('yarn')
+    adapter('input-classic')
+    adapter(release < 11403 ? 'yarn-draw' : 'yarn-render')
+    adapter(release == 11400 ? 'yarn-14' : release < 11403 ? 'yarn-14-1' : 'yarn-14-3')
+} else {
+    adapter('mojang')
+    adapter(release < 11900 ? 'text-component' : 'literal')
+    adapter(release < 11904 ? 'focus-classic' : release < 12002 ? 'focus-tick' : 'focus')
+    adapter(release < 11600 ? 'edit-string' : release < 11602 ? 'edit-component' :
+            release < 12109 ? 'edit-visual' : 'edit-formatter')
+    adapter(release < 12109 ? 'input-classic' : 'input-event')
+    adapter(release < 11600 ? 'immediate' : release < 12000 ? 'pose' :
+            release < 260100 ? 'graphics' : release < 260400 ? 'extract' : 'extract-26-4')
+    adapter(release < 12109 ? 'keys-classic' : release < 12111 ? 'keys-location' : 'keys-identifier')
+    adapter(release < 260200 ? 'client-screen' : 'gui-screen')
+    if (release < 11700) {
+        adapter('legacy')
+        adapter(release < 11600 ? 'hud-immediate' : 'hud-pose')
+    } else {
+        adapter(release < 260100 ? 'fabric-v1' : 'fabric-26')
+        if (release >= 260100) adapter(release < 260300 ? 'ime-glfw' : 'ime-sdl')
+    }
+}
+if (release < 11700) {
+    sourceSets.main.java.srcDir('src/legacy/java')
+    sourceSets.main.resources.srcDir('src/legacy/resources')
+}
+
+if (release < 12109) adapter('glfw')

@@ -4,15 +4,13 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * NRLLink UDP 通信客户端。
@@ -26,61 +24,45 @@ import org.slf4j.LoggerFactory;
  */
 public class NRLUDPClient {
 
-    private DatagramSocket socket;
-    private InetAddress serverAddress;
-    private int serverPort;
+    private volatile DatagramSocket socket;
+    private final InetAddress serverAddress;
+    private final int serverPort;
     private Thread receiveThread;
     private Thread heartbeatThread;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Logger LOGGER = LoggerFactory.getLogger("NRL-UDP-Client");
+    private static final Logger LOGGER = Logger.getLogger("NRL-UDP-Client");
 
     private String callSign;
-    private int ssid;
+    private volatile int ssid;
     private int dmrid;
     private String password;
-    private int devModel = NRLProtocol.DEVMODEL_MC_CLIENT;
+    private final int devModel = NRLProtocol.DEVMODEL_MC_CLIENT;
     private int groupId;
-    private long packetsSent;
-    private long packetsReceived;
+    private final AtomicLong packetsSent = new AtomicLong();
+    private final AtomicLong packetsReceived = new AtomicLong();
     private final AtomicInteger packetCount = new AtomicInteger(0);
-    private long lastHeartbeatTime;
-    private Consumer<NRLPacket> packetReceiver;
-    private final ConcurrentLinkedQueue<byte[]> sendQueue = new ConcurrentLinkedQueue<>();
+    private volatile long lastHeartbeatTime;
+    private volatile long lastReplyTime;
+    private volatile Consumer<NRLPacket> packetReceiver;
 
-    // ========== 接收循环 ==========
-    private void receiveLoop() {
-        byte[] recvBuffer = new byte[4096];
-        while (running.get() && socket != null && !socket.isClosed()) {
+    // 只有目标服务器返回合法的 NRL21 报文，才说明双向链路可用。
+    private void receiveLoop(DatagramSocket source) {
+        byte[] buffer = new byte[65535];
+        while (running.get() && !source.isClosed()) {
             try {
-                DatagramPacket dp = new DatagramPacket(recvBuffer, recvBuffer.length);
-                socket.receive(dp);
-                packetsReceived++;
-
-                byte[] data = new byte[dp.getLength()];
-                System.arraycopy(dp.getData(), dp.getOffset(), data, 0, dp.getLength());
-
-                // 验证报文版本
-                if (data.length < NRLProtocol.HEADER_SIZE) {
-                    LOGGER.warn("[NRL-UDP] 接收到的数据长度不足48字节，丢弃");
-                    continue;
-                }
-                // 检查版本字段
-                String version = new String(Arrays.copyOfRange(data, 0, 4), StandardCharsets.US_ASCII);
-                if (!version.equals("NRL2")) {
-                    LOGGER.warn("[NRL-UDP] 收到非NRL2版本报文: {}, 长度={}", version, data.length);
-                    continue;
-                }
-
-                NRLPacket pkt = NRLPacket.decode(data);
-                if (pkt != null && packetReceiver != null) {
-                    packetReceiver.accept(pkt);
-                }
-            } catch (SocketTimeoutException e) {
-                // 正常超时, 继续循环
+                DatagramPacket dp = new DatagramPacket(buffer, buffer.length);
+                source.receive(dp);
+                if (!serverAddress.equals(dp.getAddress()) || dp.getPort() != serverPort) continue;
+                NRLPacket pkt = NRLPacket.decode(Arrays.copyOf(buffer, dp.getLength()));
+                if (pkt == null) continue;
+                lastReplyTime = System.currentTimeMillis();
+                packetsReceived.incrementAndGet();
+                Consumer<NRLPacket> receiver = packetReceiver;
+                if (receiver != null) receiver.accept(pkt);
+            } catch (SocketTimeoutException ignored) {
+                // 定期退出阻塞，检查连接状态。
             } catch (Exception e) {
-                if (running.get()) {
-                    LOGGER.error("[NRL-UDP] 接收循环异常: {}", e.toString(), e);
-                }
+                if (!source.isClosed()) LOGGER.log(Level.WARNING, "[NRL-UDP] 接收失败", e);
             }
         }
     }
@@ -111,7 +93,9 @@ public class NRLUDPClient {
     /**
      * 连接服务器并启动心跳和接收线程。
      */
-    public boolean connect() {
+    public synchronized boolean connect() {
+        if (isConnected()) return true;
+        lastReplyTime = 0;
         try {
             socket = new DatagramSocket();
             socket.setSoTimeout(100); // 接收超时 100ms
@@ -119,7 +103,8 @@ public class NRLUDPClient {
             running.set(true);
 
             // 启动接收线程
-            receiveThread = new Thread(this::receiveLoop, "NRL-UDP-Recv");
+            DatagramSocket source = socket;
+            receiveThread = new Thread(() -> receiveLoop(source), "NRL-UDP-Recv");
             receiveThread.setDaemon(true);
             receiveThread.start();
 
@@ -129,11 +114,13 @@ public class NRLUDPClient {
             heartbeatThread.start();
 
             // 立即发送一次心跳
-            sendHeartbeat();
-
+            if (!sendHeartbeat()) {
+                disconnect();
+                return false;
+            }
             return true;
         } catch (Exception e) {
-            running.set(false);
+            disconnect();
             return false;
         }
     }
@@ -141,7 +128,7 @@ public class NRLUDPClient {
     /**
      * 断开连接。
      */
-    public void disconnect() {
+    public synchronized void disconnect() {
         running.set(false);
         if (receiveThread != null) {
             receiveThread.interrupt();
@@ -153,7 +140,6 @@ public class NRLUDPClient {
             socket.close();
             socket = null;
         }
-        sendQueue.clear();
     }
 
     // ========== 心跳循环 ==========
@@ -173,11 +159,11 @@ public class NRLUDPClient {
     /**
      * 发送心跳包。
      */
-    public void sendHeartbeat() {
+    public boolean sendHeartbeat() {
         NRLPacket heartbeat = NRLPacket.createHeartbeat(callSign, ssid, dmrid, password, devModel);
-        heartbeat.setCount((short) packetCount.getAndIncrement());
-        sendPacket(heartbeat);
+        if (!sendPacket(heartbeat)) return false;
         lastHeartbeatTime = System.currentTimeMillis();
+        return true;
     }
 
     // ========== 发送方法 ==========
@@ -185,23 +171,25 @@ public class NRLUDPClient {
     /**
      * 发送 NRL 报文 (原始字节)。
      */
-    public void sendRaw(byte[] data) {
-        if (socket == null || socket.isClosed() || !running.get()) return;
+    public boolean sendRaw(byte[] data) {
+        DatagramSocket target = socket;
+        if (target == null || target.isClosed() || !running.get()) return false;
         try {
             DatagramPacket dp = new DatagramPacket(data, data.length, serverAddress, serverPort);
-            socket.send(dp);
-            packetsSent++;
-        } catch (Exception e) {
-            // 发送失败, 忽略
+            target.send(dp);
+            packetsSent.incrementAndGet();
+            return true;
+        } catch (java.io.IOException e) {
+            return false;
         }
     }
 
     /**
      * 发送 NRL 报文对象。
      */
-    public void sendPacket(NRLPacket pkt) {
+    public boolean sendPacket(NRLPacket pkt) {
         pkt.setCount((short) packetCount.getAndIncrement());
-        sendRaw(pkt.encode());
+        return sendRaw(pkt.encode());
     }
 
     /**
@@ -215,9 +203,9 @@ public class NRLUDPClient {
     /**
      * 发送文本消息。
      */
-    public void sendTextMessage(String text) {
+    public boolean sendTextMessage(String text) {
         NRLPacket pkt = NRLPacket.createTextMessage(callSign, ssid, dmrid, password, devModel, text);
-        sendPacket(pkt);
+        return sendPacket(pkt);
     }
 
     /**
@@ -231,10 +219,11 @@ public class NRLUDPClient {
     /**
      * 切换群组。
      */
-    public void switchGroup(int groupId) {
-        this.groupId = groupId;
+    public boolean switchGroup(int groupId) {
         NRLPacket pkt = NRLPacket.createSwitchGroup(callSign, ssid, dmrid, password, devModel, groupId);
-        sendPacket(pkt);
+        if (!sendPacket(pkt)) return false;
+        this.groupId = groupId;
+        return true;
     }
 
     /**
@@ -248,20 +237,21 @@ public class NRLUDPClient {
     // ========== 状态 ==========
 
     public boolean isConnected() {
-        return running.get() && socket != null && !socket.isClosed();
+        DatagramSocket current = socket;
+        return running.get() && current != null && !current.isClosed();
     }
 
     public boolean isOnline() {
-        long elapsed = System.currentTimeMillis() - lastHeartbeatTime;
+        long elapsed = System.currentTimeMillis() - lastReplyTime;
         return isConnected() && elapsed < NRLProtocol.ONLINE_TIMEOUT_MS;
     }
 
     public long getPacketsSent() {
-        return packetsSent;
+        return packetsSent.get();
     }
 
     public long getPacketsReceived() {
-        return packetsReceived;
+        return packetsReceived.get();
     }
 
     public int getGroupId() {

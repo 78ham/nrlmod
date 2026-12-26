@@ -2,96 +2,65 @@ package com.nrl.nrlmod.client.gui;
 
 import com.nrl.nrlmod.client.NRLRadioManager;
 import com.nrl.nrlmod.config.NRLConfig;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.network.chat.Component;
 
-/**
- * NRL HUD 覆盖层。
- * <p>
- * 在游戏画面上显示连接状态、PTT 状态、说话者、群组等信息。
- */
-public class NRLHUDOverlay {
+import static com.nrl.nrlmod.client.gui.RadioStyle.*;
 
-    private static final Minecraft MC = Minecraft.getInstance();
+/** 按真实窗口边界限制四角 HUD，收发标识和频道名各自保留空间。 */
+public final class NRLHUDOverlay {
+    private NRLHUDOverlay() {}
 
-    public static void render(GuiGraphicsExtractor gg) {
-        if (MC.player == null) return;
-
-        NRLRadioManager radio = NRLRadioManager.getInstance();
-
-        // 未连接时不显示任何 HUD 内容
-        if (radio.getState() == NRLRadioManager.ConnectionState.DISCONNECTED) {
-            return;
+    public static void render(RadioCanvas c, int width, int height, NRLRadioManager radio) {
+        if (!NRLConfig.HUD_ENABLED.get() || radio.getState() == NRLRadioManager.ConnectionState.DISCONNECTED
+                || width < 120 || height < 56) return;
+        int w = Math.min(width, 176), h = 54;
+        int corner = Math.max(0, Math.min(3, NRLConfig.HUD_CORNER.get()));
+        int dx = Math.max(0, Math.min(width - w, NRLConfig.HUD_X.get()));
+        int dy = Math.max(0, Math.min(height - h, NRLConfig.HUD_Y.get()));
+        int x = (corner & 1) == 0 ? dx : width - w - dx;
+        int y = (corner & 2) == 0 ? dy : height - h - dy;
+        if (y < 34 && x + w > width - 160 && height >= h + 34) {
+            if (corner == 0 && width - 164 - x >= 120) w = width - 164 - x;
+            else y = 34;
         }
 
-        int x = NRLConfig.HUD_X.get();
-        int y = NRLConfig.HUD_Y.get();
-        Font font = MC.font;
-
-        // 计算面板高度
-        int lines = 6; // 基础行数 (增加服务器行)
-        int lineHeight = font.lineHeight + 2;
-        int panelWidth = 200;
-        int panelHeight = lines * lineHeight + 8;
-
-        // 绘制半透明背景
-        gg.fill(x, y, x + panelWidth, y + panelHeight, 0x80000000);
-
-        // 第1行: 连接状态 + 服务器名
-        String statusIcon = radio.isOnline() ? "\u25CF" : "\u25CB"; // 绿圆/灰圆
-        int statusColor = radio.isOnline() ? 0xFF00FF00 : 0xFFFF6600;
-        String serverName = radio.getCurrentServerName().isEmpty() ? NRLConfig.SERVER_HOST.get() : radio.getCurrentServerName();
-        String statusLine = statusIcon + " " + serverName;
-        drawText(gg, font, statusLine, x + 5, y + 4, statusColor);
-
-        // 第2行: 状态消息
-        drawText(gg, font, radio.getStatusMessage(), x + 5, y + 4 + lineHeight, 0xFFCCCCCC);
-
-        // 第3行: PTT 状态
-        String pttLine;
-        int pttColor;
-        if (radio.isPTTActive()) {
-            pttLine = "[ 发射中 ] PTT ACTIVE";
-            pttColor = 0xFFFF0000;
-        } else if (radio.isMuted()) {
-            pttLine = "[ 静音 ] 收听已关闭";
-            pttColor = 0xFF666666;
-        } else {
-            pttLine = "[ 收听中 ]";
-            pttColor = 0xFF00AA00;
+        // 为快捷栏、生命值、饥饿值和副手物品留出空间。宽屏的两侧仍可贴底显示。
+        int center = width / 2;
+        if (height >= h + 34 + 64 && x < center + 122 && x + w > center - 122) {
+            y = Math.min(y, height - 64 - h);
         }
-        drawText(gg, font, pttLine, x + 5, y + 4 + lineHeight * 2, pttColor);
 
-        // 第4行: 当前说话者
+        // 小窗中上下空间都可能不足。只在即将遮挡准星时，收窄面板并贴向所选一侧。
+        int midY = height / 2;
+        if (width >= 256 && x < center + 8 && x + w > center - 8 && y < midY + 8 && y + h > midY - 8) {
+            int margin = Math.min(dx, center - 8 - 120);
+            w = Math.min(w, center - 8 - margin);
+            x = (corner & 1) == 0 ? margin : width - w - margin;
+            if (height >= h + 34 + 64) y = Math.max(34, Math.min(y, height - 64 - h));
+        }
+
+        c.box(x, y, w, h, 0xE6101622);
+        c.box(x, y, 2, h, modeColor(radio));
+        String state = c.translate(connection(radio));
+        String mode = c.translate(mode(radio));
+        int chipWidth = c.measure(mode) + 10;
+        c.label(state + "  " + radio.getCurrentServerName(), x + 7, y + 5,
+                w - chipWidth - 16, radio.isOnline() ? GREEN : GOLD);
+        chip(c, mode, x + w - 4, y + 2, modeColor(radio));
+        c.label(channel(c, radio.getGroup()), x + 7, y + 18, w - 12, TEXT);
         String speaker = radio.getCurrentSpeaker();
-        String speakerLine;
-        int speakerColor;
-        if (!speaker.isEmpty()) {
-            speakerLine = "\u266B " + speaker + "-" + radio.getCurrentSpeakerSsid();
-            speakerColor = 0xFFFFFF00;
-        } else {
-            speakerLine = "  无通话";
-            speakerColor = 0xFF888888;
+        String key = radio.getStatusKey();
+        String line = radio.getIdentity();
+        int color = SUBTLE;
+        if (!radio.isPTTActive() && !speaker.isEmpty()) {
+            line = c.translate("hud.speaker") + " " + speaker;
+            color = GOLD;
+        } else if (key.startsWith("error.") || radio.getPendingGroup() >= 0) {
+            line = c.translate(key);
+            color = key.startsWith("error.") ? RED : GOLD;
         }
-        drawText(gg, font, speakerLine, x + 5, y + 4 + lineHeight * 3, speakerColor);
-
-        // 第5行: 群组
-        String groupLine = "频道: " + radio.getCurrentGroupName() + " (ID:" + radio.getCurrentGroupId() + ")";
-        drawText(gg, font, groupLine, x + 5, y + 4 + lineHeight * 4, 0xFFAAAAAA);
-
-        // 第6行: 在线设备数
-        int onlineCount = (int) radio.getOnlineDevices().values().stream()
-                .filter(NRLRadioManager.OnlineDevice::isOnline).count();
-        String onlineLine = "在线设备: " + onlineCount + " | 收发: " +
-                radio.getPacketsReceived() + "/" + radio.getPacketsSent();
-        drawText(gg, font, onlineLine, x + 5, y + 4 + lineHeight * 5, 0xFF888888);
-    }
-
-    private static void drawText(GuiGraphicsExtractor gg, Font font, String text, int x, int y, int color) {
-        // 阴影效果
-        gg.text(font, text, x + 1, y + 1, 0x40000000, false);
-        gg.text(font, text, x, y, color, false);
+        c.label(line, x + 7, y + 30, w - 12, color);
+        String stats = c.translate("stats.devices") + " " + radio.getOnlineCount() + "   RX "
+                + radio.getPacketsReceived() + "   TX " + radio.getPacketsSent();
+        c.label(stats, x + 7, y + 42, w - 12, SUBTLE);
     }
 }

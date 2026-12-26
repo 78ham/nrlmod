@@ -3,228 +3,85 @@ package com.nrl.nrlmod.audio;
 import com.nrl.nrlmod.config.NRLConfig;
 import com.nrl.nrlmod.network.NRLProtocol;
 
-import javax.sound.sampled.*;
-import java.util.ArrayList;
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.TargetDataLine;
 import java.util.List;
 import java.util.function.Consumer;
 
-/**
- * 麦克风音频采集器。
- * <p>
- * 使用 javax.sound.sampled 采集 16-bit 单声道 8kHz PCM 音频,
- * 每帧 (20ms = 320 字节 = 160 样本) 经 G.711 A-law 编码后,
- * 通过回调传递给上层 (UDP 发送)。
- * <p>
- * 支持指定音频设备 (Mixer), 并在编码前对 PCM 样本应用输入增益。
- */
+/** 按住 PTT 时采集单声道 PCM。每 20 ms 转换为一个 160 字节的 A-law 帧。 */
 public class AudioCapture {
-
-    private TargetDataLine micLine;
-    private Thread captureThread;
-    private volatile boolean capturing = false;
-    private volatile boolean pttActive = false;
-
     private final Consumer<byte[]> frameCallback;
     private final String deviceName;
-
-    // 音频格式: 8kHz, 16-bit, 单声道, 有符号, little-endian
-    private final AudioFormat format;
-    private final int frameBytes = NRLProtocol.G711_FRAME_SAMPLES * 2; // 160 * 2 = 320 bytes
+    private volatile TargetDataLine micLine;
+    private volatile Thread captureThread;
+    private volatile boolean pttActive;
 
     public AudioCapture(Consumer<byte[]> frameCallback) {
         this(frameCallback, null);
     }
 
-    /**
-     * @param frameCallback G.711 帧回调
-     * @param deviceName    指定的音频设备名 (null 或空 = 系统默认)
-     */
     public AudioCapture(Consumer<byte[]> frameCallback, String deviceName) {
         this.frameCallback = frameCallback;
         this.deviceName = deviceName;
-        this.format = new AudioFormat(
-                NRLProtocol.G711_SAMPLE_RATE,  // 8000 Hz
-                16,                              // 16-bit
-                1,                               // 单声道
-                true,                            // 有符号
-                false                            // little-endian
-        );
     }
 
-    /**
-     * 列出所有支持录音的音频设备名。
-     */
     public static List<String> listInputDevices() {
-        List<String> devices = new ArrayList<>();
-        for (Mixer.Info info : AudioSystem.getMixerInfo()) {
-            Mixer mixer = AudioSystem.getMixer(info);
-            try {
-                if (mixer.isLineSupported(new DataLine.Info(TargetDataLine.class, getPreferredFormat()))) {
-                    devices.add(info.getName());
-                }
-            } catch (Exception ignored) {}
-        }
-        return devices;
+        return PcmAudio.devices(TargetDataLine.class);
     }
 
-    private static AudioFormat getPreferredFormat() {
-        return new AudioFormat(NRLProtocol.G711_SAMPLE_RATE, 16, 1, true, false);
-    }
-
-    /**
-     * 打开麦克风 (初始化, 不开始采集)。
-     */
     public boolean open() {
-        try {
-            DataLine.Info info = new DataLine.Info(TargetDataLine.class, format);
-            micLine = openTargetDataLine(deviceName, format, frameBytes * 8);
-            if (micLine == null) {
-                // 降级: 尝试系统支持的格式
-                return tryFallbackFormat();
-            }
-            return true;
-        } catch (LineUnavailableException e) {
-            return tryFallbackFormat();
-        }
+        micLine = PcmAudio.open(TargetDataLine.class, deviceName);
+        return micLine != null;
     }
 
-    /**
-     * 通过指定 Mixer 打开 TargetDataLine, 失败则尝试系统默认。
-     */
-    private TargetDataLine openTargetDataLine(String devName, AudioFormat fmt, int bufSize)
-            throws LineUnavailableException {
-        if (devName != null && !devName.isEmpty()) {
-            for (Mixer.Info info : AudioSystem.getMixerInfo()) {
-                if (info.getName().equals(devName)) {
-                    Mixer mixer = AudioSystem.getMixer(info);
-                    DataLine.Info lineInfo = new DataLine.Info(TargetDataLine.class, fmt);
-                    if (mixer.isLineSupported(lineInfo)) {
-                        TargetDataLine line = (TargetDataLine) mixer.getLine(lineInfo);
-                        line.open(fmt, bufSize);
-                        return line;
-                    }
-                    break;
-                }
-            }
-        }
-        // 系统默认
-        DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
-        if (!AudioSystem.isLineSupported(info)) return null;
-        TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
-        line.open(fmt, bufSize);
-        return line;
-    }
-
-    /**
-     * 降级方案: 尝试系统支持的格式。
-     */
-    private boolean tryFallbackFormat() {
-        try {
-            AudioFormat fallback = new AudioFormat(44100, 16, 1, true, false);
-            micLine = openTargetDataLine(deviceName, fallback, 4096);
-            if (micLine == null) {
-                fallback = new AudioFormat(48000, 16, 1, true, false);
-                micLine = openTargetDataLine(deviceName, fallback, 4096);
-                if (micLine == null) return false;
-            }
-            return true;
-        } catch (LineUnavailableException e2) {
-            return false;
-        }
-    }
-
-    /**
-     * 开始采集音频。当 PTT 激活时, 编码后的 G.711 帧通过回调传递。
-     */
-    public void startCapture() {
-        if (capturing || micLine == null) return;
-        capturing = true;
-        micLine.start();
-        captureThread = new Thread(this::captureLoop, "NRL-AudioCapture");
+    public synchronized void startCapture() {
+        TargetDataLine line = micLine;
+        if (captureThread != null || line == null) return;
+        line.flush();
+        line.start();
+        captureThread = new Thread(() -> captureLoop(line), "NRL-AudioCapture");
         captureThread.setDaemon(true);
         captureThread.start();
     }
 
-    private void captureLoop() {
-        byte[] frameBuffer = new byte[frameBytes];
-        int framePos = 0;
-
-        while (capturing && micLine != null) {
-            int toRead = frameBytes - framePos;
-            byte[] readBuffer = new byte[toRead];
-            int bytesRead = micLine.read(readBuffer, 0, toRead);
-
-            if (bytesRead <= 0) continue;
-
-            // 仅在 PTT 激活时编码并发送
-            if (pttActive && frameCallback != null) {
-                System.arraycopy(readBuffer, 0, frameBuffer, framePos, bytesRead);
-                framePos += bytesRead;
-
-                if (framePos >= frameBytes) {
-                    // 在 G.711 编码前应用输入增益
-                    applyGain(frameBuffer, frameBytes);
-                    byte[] g711Frame = G711ALaw.encodeFromBytes(frameBuffer, 0, frameBytes);
-                    frameCallback.accept(g711Frame);
-                    framePos = 0;
-                }
-            } else {
-                framePos = 0;
+    private void captureLoop(TargetDataLine line) {
+        int samples = Math.round(line.getFormat().getSampleRate() * NRLProtocol.FRAME_INTERVAL_MS / 1000);
+        byte[] frame = new byte[samples * 2];
+        int pos = 0;
+        while (captureThread == Thread.currentThread() && line.isOpen()) {
+            int read = line.read(frame, pos, frame.length - pos);
+            if (read <= 0) continue;
+            pos += read;
+            if (pos < frame.length) continue;
+            if (pttActive && captureThread == Thread.currentThread()) {
+                byte[] pcm = PcmAudio.convert(frame, NRLProtocol.G711_FRAME_SAMPLES, NRLConfig.AUDIO_INPUT_GAIN.get());
+                frameCallback.accept(G711ALaw.encodeFromBytes(pcm));
             }
+            pos = 0;
         }
     }
 
-    /**
-     * 对 16-bit little-endian PCM 数据应用输入增益。
-     * 增益值来自 NRLConfig.AUDIO_INPUT_GAIN, 1.0 = 不变, 2.0 = 放大两倍。
-     */
-    private void applyGain(byte[] pcm, int length) {
-        double gain = NRLConfig.AUDIO_INPUT_GAIN.get();
-        if (gain == 1.0 || gain <= 0) return;
-
-        int samples = length / 2;
-        for (int i = 0; i < samples; i++) {
-            int lo = pcm[i * 2] & 0xFF;
-            int hi = pcm[i * 2 + 1];
-            short sample = (short) ((hi << 8) | lo);
-
-            double scaled = sample * gain;
-            if (scaled > 32767) scaled = 32767;
-            else if (scaled < -32768) scaled = -32768;
-
-            short result = (short) scaled;
-            pcm[i * 2] = (byte) (result & 0xFF);
-            pcm[i * 2 + 1] = (byte) ((result >> 8) & 0xFF);
-        }
-    }
-
-    /**
-     * 设置 PTT (Push-To-Talk) 状态。
-     */
-    public void setPTT(boolean active) {
-        this.pttActive = active;
-        if (active && !capturing) {
+    public synchronized void setPTT(boolean active) {
+        if (!active) {
+            stopCapture();
+        } else if (micLine != null) {
             startCapture();
+            pttActive = captureThread != null;
         }
     }
 
-    /**
-     * 停止采集。
-     */
-    public void stopCapture() {
-        capturing = false;
+    public synchronized void stopCapture() {
         pttActive = false;
-        if (micLine != null) micLine.stop();
-        if (captureThread != null) {
-            captureThread.interrupt();
-            captureThread = null;
+        Thread old = captureThread;
+        captureThread = null;
+        if (old != null) {
+            old.interrupt();
+            micLine.stop();
+            micLine.flush();
         }
     }
 
-    /**
-     * 关闭并释放麦克风资源。
-     */
-    public void close() {
+    public synchronized void close() {
         stopCapture();
         if (micLine != null) {
             micLine.close();
@@ -233,6 +90,10 @@ public class AudioCapture {
     }
 
     public boolean isPTTActive() { return pttActive; }
-    public boolean isCapturing() { return capturing; }
-    public AudioFormat getFormat() { return micLine != null ? micLine.getFormat() : format; }
+    public boolean isCapturing() { return captureThread != null; }
+
+    public AudioFormat getFormat() {
+        TargetDataLine line = micLine;
+        return line != null ? line.getFormat() : PcmAudio.format(NRLProtocol.G711_SAMPLE_RATE);
+    }
 }
