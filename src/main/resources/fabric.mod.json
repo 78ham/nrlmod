@@ -8,9 +8,9 @@
     "78han Team"
   ],
   "contact": {
-    "homepage": "https://github.com/78han/nrlmod",
-    "issues": "https://github.com/78han/nrlmod/issues",
-    "sources": "https://github.com/78han/nrlmod"
+    "homepage": "https://github.com/78ham/nrlmod",
+    "issues": "https://github.com/78ham/nrlmod/issues",
+    "sources": "https://github.com/78ham/nrlmod"
   },
   "license": "MIT",
   "environment": "client",
@@ -20,9 +20,8 @@
     ]
   },
   "depends": {
-    "fabricloader": ">=0.18.4",
-    "fabric-api": "*",
-    "minecraft": "~26.2",
-    "java": ">=17"
+    "fabricloader": ">=${loader}",
+    "minecraft": "${minecraft}",
+    "java": ">=${java}"
   }
 }

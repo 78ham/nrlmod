@@ -2,39 +2,48 @@ name: Build
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      all_versions:
+        description: Build every release in gradle/targets.properties
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Gradle Build
+    name: Gradle Build (${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
-
-      - name: Build
-        run: ./gradlew build --stacktrace
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - name: Build, test and verify mod metadata
+        env:
+          SHARD: ${{ matrix.shard }}/5
+          ALL_VERSIONS: ${{ inputs.all_versions }}
+        run: |
+          if [[ "$ALL_VERSIONS" == true ]]; then
+            python3 scripts/build_matrix.py --shard "$SHARD"
+          else
+            python3 scripts/build_matrix.py --smoke --shard "$SHARD"
+          fi
+      - uses: actions/upload-artifact@v7
         with:
-          name: nrlmod-jars
+          name: nrlmod-jars-${{ matrix.shard }}
           path: build/libs/*.jar
           if-no-files-found: error

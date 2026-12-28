@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "com.nrl.nrlmod.client.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "client": ["ClientTickMixin", "OptionsMixin", "HudMixin", "LanguageMixin"],
+  "injectors": {"defaultRequire": 1}
+}

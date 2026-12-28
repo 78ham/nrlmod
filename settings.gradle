@@ -7,9 +7,6 @@ pluginManagement {
         mavenCentral()
         gradlePluginPortal()
     }
-    plugins {
-        id 'net.fabricmc.fabric-loom-no-remap' version '1.14.0-alpha.18'
-    }
 }
 
 rootProject.name = 'nrlmod'

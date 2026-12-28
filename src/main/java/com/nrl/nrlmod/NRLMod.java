@@ -1,7 +1,6 @@
 package com.nrl.nrlmod;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.logging.Logger;
 
 /**
  * NRL Radio Communicator 常量与日志。
@@ -12,7 +11,7 @@ import org.slf4j.LoggerFactory;
 public final class NRLMod {
 
     public static final String MOD_ID = "nrlmod";
-    public static final Logger LOGGER = LoggerFactory.getLogger("NRLMod");
+    public static final Logger LOGGER = Logger.getLogger("NRLMod");
 
     private NRLMod() {}
 }

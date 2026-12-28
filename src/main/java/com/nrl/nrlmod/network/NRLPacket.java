@@ -1,11 +1,10 @@
 package com.nrl.nrlmod.network;
 
-import java.io.ByteArrayOutputStream;
-import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * NRL21 二进制报文编解码器。
@@ -112,6 +111,8 @@ public class NRLPacket {
 
         // Length
         pkt.length = buf.getShort();
+        if (!Arrays.equals(pkt.version, NRLProtocol.VERSION)
+                || Short.toUnsignedInt(pkt.length) != raw.length) return null;
 
         // DMRID
         pkt.dmrid = new byte[3];
@@ -284,6 +285,10 @@ public class NRLPacket {
         return NRLPacket.bytesToAscii(callSign);
     }
 
+    public int getDmrid() {
+        return ((dmrid[0] & 255) << 16) | ((dmrid[1] & 255) << 8) | (dmrid[2] & 255);
+    }
+
     public int getSsid() {
         return ssid & 0xFF;
     }
@@ -320,7 +325,7 @@ public class NRLPacket {
 
     public void setCallSign(String callSign) {
         if (callSign == null) callSign = "N0CALL";
-        byte[] bytes = callSign.toUpperCase().getBytes(StandardCharsets.US_ASCII);
+        byte[] bytes = callSign.toUpperCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII);
         Arrays.fill(this.callSign, (byte) 0);
         int len = Math.min(bytes.length, 6);
         System.arraycopy(bytes, 0, this.callSign, 0, len);

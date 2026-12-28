@@ -1,78 +1,52 @@
-# 🏗️ 从源码构建
+# 从源码构建与自测
 
-本文档介绍如何从源码构建 NRL Radio Communicator。
+## 选择目标
 
-## 环境要求
-
-| 组件 | 要求 | 说明 |
-|---|---|---|
-| JDK | **25**（Temurin 等任意发行版均可） | Gradle 工具链使用 25；产出的字节码兼容 **Java 17+** |
-| Gradle | 不需要单独安装 | 项目自带 Gradle Wrapper (9.7.1)，首次构建自动下载 |
-| 网络 | 可访问 Maven Central / Fabric Maven | 首次构建需要下载 Minecraft 与依赖 |
-
-> ℹ️ MC 26.2 本体不再混淆（无官方 mappings / Yarn），本项目使用 Fabric Loom 的
-> no-remap 插件（`net.fabricmc.fabric-loom-no-remap`），**无需任何 mappings 配置**，
- Fabric Loader / Fabric API 也直接以官方名发布。
-
-## 构建步骤
+安装 JDK 25，再用项目的 Gradle 9.9.4 Wrapper。首次构建需要访问 Gradle、Mojang、Fabric Maven 和 Maven Central。1.0 至 1.13.2 还需访问 GitHub 上固定提交的 Calamus 映射。可选的批量脚本需要 Python 3.9 或更新版本。
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/78han/nrlmod.git
+git clone https://github.com/78ham/nrlmod.git
 cd nrlmod
-
-# 2. 构建
-./gradlew build            # Linux / macOS
-gradlew.bat build          # Windows
+./gradlew build
+./gradlew build -Pminecraft_version=1.20.1
+./gradlew build -Pminecraft_version=1.8.9
 ```
 
-Windows 用户也可以直接使用仓库内的辅助脚本 `build.bat`（自动定位 JAVA_HOME）。
+在 Windows 上使用 `gradlew.bat`。默认版本在 `gradle.properties` 中设置，当前为 26.2。
+[目标表](../gradle/targets.properties)逐行列出可用的 Minecraft 正式版、运行时 Java 版本和 Fabric API 版本。请按完整版本号选择，例如 `1.21` 和 `1.21.1` 分别构建。
 
-## 构建产物
+每次构建生成两个文件。将 `build/libs/nrlmod-<模组版本>+mc<Minecraft版本>.jar` 放进对应实例的 `mods` 目录。`-sources.jar` 供开发者阅读。不同目标的产物可以共存于 `build/libs`，游戏实例中只放一份匹配的运行包。
 
-| 文件 | 用途 |
-|---|---|
-| `build/libs/nrlmod-<mod版本>+mc<MC版本>.jar` | **发布用 jar**，放入 `mods` 文件夹即可 |
-| `build/libs/nrlmod-<mod版本>+mc<MC版本>-sources.jar` | 源码 jar（开发/存档用途） |
-
-例如 `1.17.0` 版本构建后得到：
-
-```
-build/libs/
-├── nrlmod-1.17.0+mc26.2.jar
-└── nrlmod-1.17.0+mc26.2-sources.jar
-```
-
-## 常用命令
+## 批量构建
 
 ```bash
-./gradlew build      # 完整构建（含测试与检查）
-./gradlew build -x test   # 跳过测试
-./gradlew runClient  # 启动开发客户端测试模组（游戏目录 run/）
-./gradlew clean      # 清理构建产物
+python3 scripts/build_matrix.py --list
+python3 scripts/build_matrix.py 1.8.9 1.20.1 26.2
+python3 scripts/build_matrix.py --smoke
+python3 scripts/build_matrix.py
 ```
 
-## IDE 支持
+最后一条命令会依次验证全部目标。可以用 `--shard 1/5` 选择其中一组。请在不同工作目录中并行构建，同一目录内的构建会共用中间文件。PR 会在五个任务中检查接口变化点，手动运行 Build 工作流并选择 `all_versions` 可覆盖整张表。脚本会汇总失败版本并返回非零退出码。
 
-- **IntelliJ IDEA**：直接以 Gradle 项目导入即可；建议安装 Minecraft Development 插件。
-- **VS Code**：安装 *Extension Pack for Java* + *Gradle for Java*，导入 Gradle 项目。
+## 测试
 
-## 常见问题
+`./gradlew test` 运行无窗口的 JUnit 测试，使用本机回环 UDP、HTTP 服务和模拟音频设备。测试包含编码向量、采样率转换、配置边界、连接取消、PTT 松键、频道回执、长消息换行、中英文字宽、焦点与 HUD 边界。测试无需真实电台或麦克风。
 
-<details>
-<summary><b>构建报错找不到 JDK 25？</b></summary>
+`./gradlew build` 还会执行 `verifyModJar`，检查分发 JAR 的游戏及 Java 依赖、客户端入口、语言资源和目标所需的 Mixin。测试与检查通过后，仍应在对应的实际客户端确认输入和渲染。
 
-Gradle 会通过 Java Toolchain 自动探测本机 JDK。确保安装了 JDK 25，或在
-`org.gradle.java.installations.paths`（`~/.gradle/gradle.properties`）中指定其路径，
-也可以设置 `JAVA_HOME` 环境变量后重新构建。
-</details>
+### 客户端检查表
 
-<details>
-<summary><b>首次构建下载依赖很慢？</b></summary>
+- 在独立测试实例中切换中文、英文和界面缩放，用 960×540 和 640×480 等窗口尺寸检查四个标签页。Linux 上可以在 Xvfb 虚拟显示器中操作。
+- 新建或复制一份测试配置，使用已获准的测试服务。未启用自动连接时开关面板应保持离线。检查无效端口、设备密码遮罩、输入值跨页和缩放保留。
+- 连接后核对实际服务器、有效 SSID、频道列表、搜索结果和回执。测试长列表滚动、键盘聚焦、回车发送、离线草稿和消息回看。
+- 进入消息页直接键入，再点空白处退出编辑，确认此时输入的字符不会进入草稿。重新点击输入框并立刻打字。低帧率下连续输入 `aa11`、`bb22`、`cc33`，每条以回车结束，核对回环服务器收到了三条完整且独立的消息。
+- 用测试音频设备验证 PTT 按下、释放、失焦、切台与断开。检查静音、HUD 四角定位、准星、快捷栏及教程提示的可见性。按 F1 或打开聊天、背包时，HUD 应隐藏。关闭面板后，原版聊天框应能正常输入。
+- 在历史版本检查按键是否出现在控制设置中，关闭再打开实例后应保留用户绑定。
 
-依赖来自 Maven Central 与 Fabric Maven，国内网络可为其配置镜像或代理。
-</details>
+## 分层与映射
 
----
-
-> 本模组由 78han 团队研发。
+- `src/main/java` 中的面板、HUD、无线电和音频代码由所有版本共用。`gradle/compat.gradle` 为每个目标选择 `src/compat` 下的输入、文本框、绘制及客户端事件适配器。编辑时在 IDE 的 Gradle 参数中设置相同的 `-Pminecraft_version`。
+- 1.0 至 1.13.2 使用 [Ornithe](https://ornithemc.net/) Fabric 的 Calamus Gen 2。Loom 从 [Calamus 的固定提交](https://github.com/OrnitheMC/calamus/tree/5927044ea7871e2eb8532b04654433b6520c6ea5/mappings)读取中间名。[精简命名表](../gradle/ornithe.tiny)只标出适配器依赖的游戏接口，命名参考 [Feather Gen 2](https://github.com/OrnitheMC/feather/tree/249d8c431e57a84c6255496b6293d300000d0b24/mappings)。两套映射均以 CC0 提供。1.0 的映射版本名为 `1.0.0`。1.5.2 及以前的运行包内嵌 Gson。
+- 1.14 至 1.14.3 使用 Yarn。1.14.4 至 1.21.11 使用 Mojang 官方名。Loom 在分发前将模组重映射到启动器使用的中间名。
+- 26.1 起直接使用游戏类名。1.17 起的各版本使用与目标匹配的 Fabric API。
+- JDK 25 负责构建。早期客户端按 Java 8 或 16 输出字节码，其余目标按 Java 17 输出。游戏自身仍须满足目标表中的 Java 要求。

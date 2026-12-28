@@ -1,40 +1,59 @@
 package com.nrl.nrlmod.network;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
-import java.util.Map;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionException;
 
 /**
  * NRLLink HTTP API 客户端。
  * <p>
- * 使用 Java HttpClient 调用 NRLLink Server 的 REST API,
+ * 使用 JDK 内置 HTTP 接口调用 NRLLink Server 的 REST API,
  * 支持用户登录、群组管理、设备查询等操作。
  */
 public class NRLHttpClient {
 
-    private final HttpClient httpClient;
     private final Gson gson = new Gson();
     private final String baseUrl;
     private volatile String token;
 
-    // 缓存: 群组列表
-    private final Map<Integer, String> groupCache = new ConcurrentHashMap<>();
-
     public NRLHttpClient(String host, int webPort, boolean useHttps) {
         String scheme = useHttps ? "https" : "http";
         this.baseUrl = scheme + "://" + host + ":" + webPort;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+    }
+
+    /** Gson 2.2.2 不会自动为 JsonObject 选择树解析器，必须从 JsonElement 读取。 */
+    private JsonObject parseJson(String json) {
+        return gson.fromJson(json, JsonElement.class).getAsJsonObject();
+    }
+
+    private JsonObject readJson(String response) {
+        try {
+            return parseJson(response);
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private JsonObject readData(String response) {
+        try {
+            JsonObject json = parseJson(response);
+            if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) return json.getAsJsonObject("data");
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+        return null;
     }
 
     // ========== 认证 ==========
@@ -48,20 +67,13 @@ public class NRLHttpClient {
         body.addProperty("username", username);
         body.addProperty("password", password);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/user/login"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                .timeout(Duration.ofSeconds(15))
-                .build();
-
-        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        return request(baseUrl + "/user/login", body.toString(), null)
                 .thenApply(this::parseLoginResponse);
     }
 
-    private LoginResult parseLoginResponse(HttpResponse<String> response) {
+    private LoginResult parseLoginResponse(String response) {
         try {
-            JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
+            JsonObject json = parseJson(response);
             int code = json.get("code").getAsInt();
             if (code == NRLProtocol.API_CODE_SUCCESS) {
                 this.token = json.getAsJsonObject("data").get("token").getAsString();
@@ -83,13 +95,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getUserInfo() {
         return sendGetWithAuth("/user/info")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -115,17 +121,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getGroupListMini() {
         return sendPostWithAuth("/group/list/mini", "")
-                .thenApply(resp -> {
-                    try {
-                        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-                        if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) {
-                            return json.getAsJsonObject("data");
-                        }
-                    } catch (Exception e) {
-                        // ignore
-                    }
-                    return null;
-                });
+                .thenApply(this::readData);
     }
 
     /**
@@ -134,17 +130,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getGroupList() {
         return sendPostWithAuth("/group/list", "{}")
-                .thenApply(resp -> {
-                    try {
-                        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-                        if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) {
-                            return json.getAsJsonObject("data");
-                        }
-                    } catch (Exception e) {
-                        // ignore
-                    }
-                    return null;
-                });
+                .thenApply(this::readData);
     }
 
     /**
@@ -156,17 +142,7 @@ public class NRLHttpClient {
         body.addProperty("group_id", String.valueOf(groupId));
 
         return sendPostWithAuth("/group/get", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-                        if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) {
-                            return json.getAsJsonObject("data");
-                        }
-                    } catch (Exception e) {
-                        // ignore
-                    }
-                    return null;
-                });
+                .thenApply(this::readData);
     }
 
     // ========== 设备管理 ==========
@@ -177,17 +153,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getOnlineDevices() {
         return sendPostWithAuth("/device/list", "{}")
-                .thenApply(resp -> {
-                    try {
-                        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-                        if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) {
-                            return json.getAsJsonObject("data");
-                        }
-                    } catch (Exception e) {
-                        // ignore
-                    }
-                    return null;
-                });
+                .thenApply(this::readData);
     }
 
     /**
@@ -196,13 +162,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getMyDevices() {
         return sendGetWithAuth("/device/mydevlist")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -211,18 +171,12 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getDeviceQTHs() {
         return sendGetWithAuth("/device/qths")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     // ========== 平台信息 & 服务器列表 ==========
 
-/**
+    /**
      * 自动拉取平台服务器列表 (公开接口, 无需登录)。
      * GET /platform/list
      *
@@ -247,16 +201,10 @@ public class NRLHttpClient {
                 ? normalizedHost.replaceAll("/+$", "") + "/platform/list"
                 : "https://" + normalizedHost + "/platform/list";
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(fixedUrl))
-                .GET()
-                .timeout(Duration.ofSeconds(15))
-                .build();
-
-        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        return request(fixedUrl, null, null)
                 .thenApply(resp -> {
                     try {
-                        JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
+                        JsonObject json = parseJson(resp);
                         if (json.get("code").getAsInt() == NRLProtocol.API_CODE_SUCCESS) {
                             return json;
                         }
@@ -275,13 +223,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getLocalServerInfo() {
         return sendGetWithAuth("/platform/info")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -290,13 +232,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getPlatformStats() {
         return sendGetWithAuth("/platform/totalstats")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -305,13 +241,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getPlatformInfo() {
         return sendGetWithAuth("/platform/info")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     // ========== 服务器管理 ==========
@@ -322,13 +252,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> getServerList() {
         return sendPostWithAuth("/server/list", "{}")
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     // ========== 房间/群组管理 (CRUD) ==========
@@ -352,19 +276,13 @@ public class NRLHttpClient {
         body.addProperty("password", password == null ? "" : password);
         if (note != null) body.addProperty("note", note);
         if (allowCallsignSsid != null && allowCallsignSsid.length > 0) {
-            var arr = new com.google.gson.JsonArray();
-            for (String s : allowCallsignSsid) arr.add(s);
+            JsonArray arr = new JsonArray();
+            for (String s : allowCallsignSsid) arr.add(new JsonPrimitive(s));
             body.add("allow_callsign_ssid", arr);
         }
 
         return sendPostWithAuth("/group/create", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -381,13 +299,7 @@ public class NRLHttpClient {
         if (note != null) body.addProperty("note", note);
 
         return sendPostWithAuth("/group/update", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -399,13 +311,7 @@ public class NRLHttpClient {
         body.addProperty("id", groupId);
 
         return sendPostWithAuth("/group/delete", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     // ========== 用户资料 ==========
@@ -431,13 +337,7 @@ public class NRLHttpClient {
         if (password != null) body.addProperty("password", password);
 
         return sendPostWithAuth("/user/profile/update", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -452,13 +352,7 @@ public class NRLHttpClient {
         body.addProperty("password", newPassword);
 
         return sendPostWithAuth("/user/password", body.toString())
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -467,13 +361,7 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> lookupByMdcid(String mdcid) {
         return sendGetWithAuth("/user/mdcid?mdcid=" + mdcid)
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     /**
@@ -482,42 +370,55 @@ public class NRLHttpClient {
      */
     public CompletableFuture<JsonObject> lookupByDmrid(String dmrid) {
         return sendGetWithAuth("/user/dmrid?dmrid=" + dmrid)
-                .thenApply(resp -> {
-                    try {
-                        return JsonParser.parseString(resp.body()).getAsJsonObject();
-                    } catch (Exception e) {
-                        return null;
-                    }
-                });
+                .thenApply(this::readJson);
     }
 
     // ========== 内部 HTTP 工具方法 ==========
 
-    private CompletableFuture<HttpResponse<String>> sendGetWithAuth(String path) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + path))
-                .GET()
-                .timeout(Duration.ofSeconds(15));
-
-        if (token != null) {
-            builder.header("x-token", token);
-        }
-
-        return httpClient.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString());
+    private CompletableFuture<String> sendGetWithAuth(String path) {
+        return request(baseUrl + path, null, token);
     }
 
-    private CompletableFuture<HttpResponse<String>> sendPostWithAuth(String path, String body) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + path))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
-                .timeout(Duration.ofSeconds(15));
+    private CompletableFuture<String> sendPostWithAuth(String path, String body) {
+        return request(baseUrl + path, body, token);
+    }
 
-        if (token != null) {
-            builder.header("x-token", token);
-        }
-
-        return httpClient.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString());
+    /** 使用 Java 8 起可用的 HTTP 接口，在工作线程中完成请求和 UTF-8 读取。 */
+    private static CompletableFuture<String> request(String url, String body, String auth) {
+        return CompletableFuture.supplyAsync(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(10000);
+                connection.setReadTimeout(15000);
+                if (auth != null) connection.setRequestProperty("x-token", auth);
+                if (body != null) {
+                    connection.setRequestMethod("POST");
+                    connection.setRequestProperty("Content-Type", "application/json");
+                    connection.setDoOutput(true);
+                    try (OutputStream stream = connection.getOutputStream()) {
+                        stream.write(body.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                int code = connection.getResponseCode();
+                if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+                try (InputStream stream = connection.getInputStream()) {
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    int length;
+                    while ((length = stream.read(chunk)) != -1) {
+                        if (bytes.size() + length > 4 * 1024 * 1024) throw new IOException("Response too large");
+                        bytes.write(chunk, 0, length);
+                    }
+                    return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+                }
+            } catch (IOException ex) {
+                throw new CompletionException(ex);
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        });
     }
 
     // ========== Getter ==========
